@@ -44,9 +44,8 @@ from flag_attn.runtime.backend._hygon.heuristics_config_utils import HEURISTICS_
 HAS_TLE = False
 # Triton 3.6 rejects ordinary Python globals referenced by @triton.jit.  This
 # must be an instantiated tl.constexpr (a type annotation is not sufficient).
-_LOG2E = tl.constexpr(1.4426950408889634)
-_PARALLAX_HEURISTICS = HEURISTICS_CONFIGS.get("parallax", {})
-_DECODE_HEURISTICS = _PARALLAX_HEURISTICS.get("default", {})
+_LOG2E = tl.constexpr(1.4426950408889634)     # log2(e)
+_DECODE_HEURISTICS = HEURISTICS_CONFIGS.get("parallax", {}).get("default", {})
 
 
 def _is_cuda_graph_capturing() -> bool:
@@ -273,9 +272,8 @@ def _parallax_decode_merge_kernel(
     tl.store(out + i_bh * K + offs_d, result, mask=mask_d)
 
 
-def _launch_config(kv_len: int, head_dim: int) -> tuple[int, ...]:
+def _launch_config() -> tuple[int, ...]:
     """Read the curated Hygon decode launch from the backend tuning file."""
-    del kv_len, head_dim
     from flag_attn.runtime import get_tuned_config
 
     def first(name):
@@ -301,12 +299,10 @@ def _launch_config(kv_len: int, head_dim: int) -> tuple[int, ...]:
 def _choose_num_splits(
     batch_heads: int,
     kv_len: int,
-    device_index: int,
     block_n: int,
     max_splits: int,
 ) -> int:
     """Split long scans only when the extra merge launch can fill idle CUs."""
-    del device_index
     num_blocks = triton.cdiv(kv_len, block_n)
     num_sms = get_sm_count()
     min_kv_len = int(_DECODE_HEURISTICS.get("decode_min_split_kv_len", 512))
@@ -321,28 +317,24 @@ def _choose_num_splits(
     return max(1, min(requested, split_limit, max_splits))
 
 
-_WORKSPACE_CACHE: dict[tuple, tuple[torch.Tensor, ...]] = {}
-
 
 def _split_workspace(
-    device: torch.device, batch_heads: int, num_splits: int, head_dim: int
+    device: torch.device,
+    batch_heads: int,
+    num_splits: int,
+    head_dim: int,
 ) -> tuple[torch.Tensor, ...]:
-    """Return stable split buffers (also avoids allocations during timing)."""
-    key = (device.type, device.index, batch_heads, num_splits, head_dim)
-    ws = _WORKSPACE_CACHE.get(key)
-    if ws is None:
-        scalar_shape = (batch_heads, num_splits)
-        vector_shape = (batch_heads, num_splits, head_dim)
-        ws = (
-            torch.empty(scalar_shape, device=device, dtype=torch.float32),
-            torch.empty(scalar_shape, device=device, dtype=torch.float32),
-            torch.empty(scalar_shape, device=device, dtype=torch.float32),
-            torch.empty(vector_shape, device=device, dtype=torch.float32),
-            torch.empty(vector_shape, device=device, dtype=torch.float32),
-        )
-        _WORKSPACE_CACHE[key] = ws
-    return ws
+    """Allocate invocation-local scratch for split-KV reduction."""
+    scalar_shape = (batch_heads, num_splits)
+    vector_shape = (batch_heads, num_splits, head_dim)
 
+    return (
+        torch.empty(scalar_shape, device=device, dtype=torch.float32),
+        torch.empty(scalar_shape, device=device, dtype=torch.float32),
+        torch.empty(scalar_shape, device=device, dtype=torch.float32),
+        torch.empty(vector_shape, device=device, dtype=torch.float32),
+        torch.empty(vector_shape, device=device, dtype=torch.float32),
+    )
 
 def _validate_inputs(
     q: torch.Tensor,
@@ -443,16 +435,13 @@ def parallax_attn_with_kvcache(
     result = torch.empty_like(q) if out is None else out
     BK = triton.next_power_of_2(D)
     batch_heads = B * HQ
-    block_n, num_warps, num_stages, max_splits, split_warps, split_stages, merge_warps, merge_stages = _launch_config(L, D)
-    device_index = q.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
+    block_n, num_warps, num_stages, max_splits, split_warps, split_stages, merge_warps, merge_stages = _launch_config()
 
     # Runtime lengths and windows use the one-CTA path so no split scans cache
     # positions which are known to be inactive.
     num_splits = 1
     if seqused_k is None and window_left < 0:
-        num_splits = _choose_num_splits(batch_heads, L, device_index, block_n, max_splits)
+        num_splits = _choose_num_splits(batch_heads, L, block_n, max_splits)
 
     if num_splits == 1:
         _parallax_decode_kernel[(batch_heads,)](
