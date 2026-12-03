@@ -44,7 +44,7 @@ import triton.language as tl
 
 from flag_attn.FLA.cumsum import chunk_global_cumsum
 from flag_attn.FLA.index import prepare_chunk_indices
-from flag_attn.parallel_nsa.bwd_preprocess import parallel_attn_bwd_preprocess
+from flag_attn.nsa.bwd_preprocess import parallel_attn_bwd_preprocess
 from flag_attn.utils import check_shared_mem, has_triton_tle, input_guard
 
 RCP_LN2 = 1.4426950216
@@ -1112,6 +1112,8 @@ def _parallel_wall_attn_fast_path(
     unsafe = torch.zeros((), device=q.device, dtype=torch.int32)
 
     fwd.prepare_qk_cache(q, k, g, q_cache, k_cache, anchor, unsafe)
+    if unsafe.item() != 0:
+        return None
 
     fwd.parallel_wall_attn_fwd(q_cache, k_cache, v, output, lse, capacity=2, scale=scale)
     return output

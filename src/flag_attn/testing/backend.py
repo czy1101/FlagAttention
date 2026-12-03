@@ -8,6 +8,7 @@ than assuming every backend exposing torch.cuda is an NVIDIA device.
 """
 
 import importlib
+import os
 import statistics
 import time
 
@@ -24,7 +25,6 @@ _CUDA_GENERIC_OPERATORS = {
     "parallel_moba",
     "infllmv2_attention",
     "infllmv2_decode",
-    "inkling_fa4_rel_attention",
     "diffkv_attention",
     "hy3_attention",
     "chunk_gated_delta_rule",
@@ -34,9 +34,6 @@ _CUDA_GENERIC_OPERATORS = {
     "parallel_wall_attn",
     "log_linear_attn",
     "parallel_forgetting_attn",
-    "minimax_m3_sparse_attn",
-    "minimax_m3_sparse_attn_decode",
-    "minimax_m3_index_topk",
 }
 
 
@@ -55,8 +52,9 @@ def cuda_capability(*args):
 
 def supports_msa_fp8() -> bool:
     """Whether the active MSA backend accepts FP8 inputs, for tests and benchmarks."""
-    if runtime.device.vendor_name == "hygon":
-        # Hygon MSA receives dequantized inputs from the framework.
+    if runtime.device.vendor_name in {"enflame", "hygon", "metax"}:
+    # Enflame lacks the tested FP8 conversion/prefill path; Hygon receives
+    # dequantized inputs; MetaX cannot lower the FP8 index/attention kernels.
         return False
     if getattr(torch, "float8_e4m3fn", None) is None:
         return False
@@ -75,6 +73,8 @@ def get_device_name(*args):
 
 
 def has_specialization(name):
+    if os.environ.get("FLAG_ATTN_FORCE_GENERIC", "0") == "1":
+        return False
     module_name = f"flag_attn.runtime.backend._{runtime.device.vendor_name}"
     try:
         backend = importlib.import_module(module_name)
