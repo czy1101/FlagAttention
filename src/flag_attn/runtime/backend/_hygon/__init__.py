@@ -55,6 +55,10 @@ _OPERATOR_EXPORTS = {
     # reaches the prefill path on its own.
     "_minimax_m3_sparse_attn_prefill": (".msa", "minimax_m3_sparse_attn"),
     "minimax_m3_sparse_attn_decode": (".msa", "minimax_m3_sparse_attn_decode"),
+    # Plain-Triton Log-Linear Attention ported from the _thead backend; the
+    # generic TLE path cannot lower tle.load on the HCU backend (R03 evidence).
+    "log_linear_attn": (".FLA.log_linear_attn.chunk", "log_linear_attn"),
+    "chunk_log_linear_attn": (".FLA.log_linear_attn.chunk", "chunk_log_linear_attn"),
 }
 
 
