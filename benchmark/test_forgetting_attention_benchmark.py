@@ -1,8 +1,8 @@
 """Official ACP vs the selected Forgetting Attention implementation. Full-call CUDA Event latency, never CUDA Graph.
 
 Run with pytest -m parallel_forgetting_attn. Latencies are in ms.
-The original reference adapters and input generation live in the single
-correctness test file. Operator marker: parallel_forgetting_attn.
+Reference adapters and input generation are shared through
+flag_attn.testing.forgetting_attention. Operator marker: parallel_forgetting_attn.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ except ModuleNotFoundError:  # Execution from the benchmark directory.
     from recording import benchmark_metric, record_benchmark_result
 
 from flag_attn.testing import backend as test_backend
-from test_forgetting_attention import (
+from flag_attn.testing.forgetting_attention import (
     DEFAULT_CASES, case_id, make_inputs,
     call_optimized, call_official, assert_bitwise,
 )
@@ -60,7 +60,7 @@ def benchmark_case(case, warmup=40, rep=400, rounds=3, seed=0):
         raise ValueError("rounds must be positive")
     inputs = make_inputs(case, seed)
     providers = {"flag_attn": lambda: call_optimized(inputs, case)}
-    compare_official = test_backend.device == "cuda"
+    compare_official = test_backend.is_nvidia()
     if compare_official:
         expected = call_official(inputs, case)
         assert_bitwise(call_optimized(inputs, case), expected)

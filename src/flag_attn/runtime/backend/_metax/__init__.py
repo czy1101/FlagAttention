@@ -33,6 +33,7 @@ _OPERATOR_EXPORTS = {
     "minimax_m3_sparse_attn_decode": (".msa", "minimax_m3_sparse_attn_decode"),
     "parallax_attn_with_kvcache": (".FLA.parallax", "parallax_attn_with_kvcache"),
     "parallax_decode": (".FLA.parallax", "parallax_decode"),
+    "parallel_forgetting_attn": (".forgetting_attention", "parallel_forgetting_attn"),
     "parallel_parallax": (".FLA.parallax", "parallel_parallax"),
     "parallel_nsa": (".FLA.nsa.parallel", "parallel_nsa"),
     "parallel_nsa_compression": (".FLA.nsa.compression", "parallel_nsa_compression"),
