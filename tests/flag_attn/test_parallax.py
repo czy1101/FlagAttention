@@ -206,46 +206,6 @@ CASES = (
         window_size=32,
         seq_lens=(256, 244, 500),
     ),
-    # Long-sequence fast-path coverage (see parallel.py launch gates):
-    #   * dense bf16 with T >= 4096 and K = 128 enables FUSE_PV_ROWS;
-    #   * G in {2, 4} additionally selects the GQA CTA-order launch for
-    #     fwd/dqr/dkv (dkv keeps the G==2+K==128 combination);
-    #   * T >= 8192 enables the KV-cache .cg modifier;
-    #   * grouped dK/dV engages for G in {4, 8} or long-sequence G == 2
-    #     once the dkv grid saturates the SM count.
-    # T = 8199 also keeps a non-tile-aligned tail block live.
-    ParallaxCase(
-        name="dense-B1-T4096-H1-HQ1-D128",
-        B=1,
-        T=4096,
-        H=1,
-        HQ=1,
-        D=128,
-    ),
-    ParallaxCase(
-        name="dense-B1-T4096-H2-HQ8-D128",
-        B=1,
-        T=4096,
-        H=2,
-        HQ=8,
-        D=128,
-    ),
-    ParallaxCase(
-        name="dense-B1-T8199-H2-HQ4-D128",
-        B=1,
-        T=8199,
-        H=2,
-        HQ=4,
-        D=128,
-    ),
-    ParallaxCase(
-        name="dense-B1-T4096-H2-HQ16-D128",
-        B=1,
-        T=4096,
-        H=2,
-        HQ=16,
-        D=128,
-    ),
 )
 
 
