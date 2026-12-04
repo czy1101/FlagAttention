@@ -37,12 +37,9 @@ import triton
 import triton.language as tl
 
 from flag_attn.runtime.backend._hygon.device_info import get_sm_count
-from flag_attn.runtime.backend._hygon.heuristics_config_utils import HEURISTICS_CONFIGS
 
-# Triton 3.6 rejects ordinary Python globals referenced by @triton.jit.  This
-# must be an instantiated tl.constexpr (a type annotation is not sufficient).
-_LOG2E = tl.constexpr(1.4426950408889634)     # log2(e)
-_DECODE_HEURISTICS = HEURISTICS_CONFIGS.get("parallax", {}).get("default", {})
+# Make log2(e) available to JIT kernels as a compile-time constant.
+_LOG2E = tl.constexpr(1.4426950408889634)
 
 
 def _is_cuda_graph_capturing() -> bool:
@@ -302,11 +299,9 @@ def _choose_num_splits(
     """Split long scans only when the extra merge launch can fill idle CUs."""
     num_blocks = triton.cdiv(kv_len, block_n)
     num_sms = get_sm_count()
-    min_kv_len = int(_DECODE_HEURISTICS.get("decode_min_split_kv_len", 512))
-    target_waves = int(_DECODE_HEURISTICS.get("decode_target_waves", 2))
-    min_tiles_per_split = int(
-        _DECODE_HEURISTICS.get("decode_merge_min_kv_tiles_per_split", 1)
-    )
+    min_kv_len = 512
+    target_waves = 2
+    min_tiles_per_split = 1
     if kv_len < min_kv_len or num_sms <= 0 or batch_heads >= num_sms:
         return 1
     requested = triton.cdiv(target_waves * num_sms, batch_heads)

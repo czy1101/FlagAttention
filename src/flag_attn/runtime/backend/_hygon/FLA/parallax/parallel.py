@@ -32,7 +32,6 @@ import triton
 import triton.language as tl
 
 from flag_attn.runtime.backend._hygon.FLA.index import prepare_chunk_indices
-from flag_attn.runtime.backend._hygon.heuristics_config_utils import HEURISTICS_CONFIGS
 from flag_attn.runtime.backend._hygon.device_info import (
     get_max_shared_memory,
     get_sm_count,
@@ -48,8 +47,7 @@ def exp2(x):
 def _block_size(head_dim: int, device_index: int) -> int:
     # Dense and variable-length paths share BT so chunk_indices stay consistent.
     del device_index
-    config = HEURISTICS_CONFIGS.get("parallax", {}).get("default", {})
-    required_shared_memory = int(config.get("forward_shared_memory_bytes", 232_448))
+    required_shared_memory = 232_448
     if get_max_shared_memory() >= required_shared_memory:
         return 64 if head_dim <= 128 else 32
     return 64
