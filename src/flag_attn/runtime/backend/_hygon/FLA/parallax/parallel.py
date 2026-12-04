@@ -47,10 +47,9 @@ def exp2(x):
 
 def _block_size(head_dim: int, device_index: int) -> int:
     # Dense and variable-length paths share BT so chunk_indices stay consistent.
-    del device_index
     config = HEURISTICS_CONFIGS.get("parallax", {}).get("default", {})
     required_shared_memory = int(config.get("forward_shared_memory_bytes", 232_448))
-    if get_max_shared_memory() >= required_shared_memory:
+    if get_max_shared_memory(device_index) >= required_shared_memory:
         return 64 if head_dim <= 128 else 32
     return 64
 
@@ -181,9 +180,10 @@ def parallax_prune_preprocess_configs(configs, named_args, **kwargs):
     if cu_seqlens is None:
         return _copy_autotune_configs(configs)
     block_t = _autotune_arg(named_args, kwargs, "BT")
+    # Candidates only carry num_warps 1/2 on DCU, so no preferred launch
+    # filter applies; keep every BP-matching candidate for the autotuner.
     tile_matches = [cfg for cfg in configs if cfg.kwargs["BP"] == block_t]
-    preferred = [cfg for cfg in tile_matches if cfg.num_warps == 4 and cfg.num_stages == 2]
-    return _copy_autotune_configs(preferred or tile_matches)
+    return _copy_autotune_configs(tile_matches)
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -2111,7 +2111,7 @@ def parallel_parallax_bwd(
     BT = _block_size(K, q.device.index)
     NQ = triton.cdiv(T, BT)
     dkv_programs = (len(chunk_indices) if cu_seqlens is not None else NQ) * B * H
-    num_sms = get_sm_count()
+    num_sms = get_sm_count(q.device.index)
     group_dkv_heads = G in (4, 8) or (G == 2 and (cu_seqlens is not None or T > 8192))
     use_grouped_dkv = (
         group_dkv_heads

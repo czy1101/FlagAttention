@@ -121,7 +121,10 @@ _moba_gather_q:
     num_warps: 8
     num_stages: 1
   
-# Curated Hygon Parallax decode launch settings.
+# Curated Hygon Parallax decode launch settings. The single and split
+# kernels share the BN tile from _parallax_decode_kernel (see
+# _launch_config in decode.py); MAX_SPLITS caps the driver-level split
+# count chosen by _choose_num_splits.
 _parallax_decode_kernel:
   - META:
       BN: 128
@@ -130,8 +133,7 @@ _parallax_decode_kernel:
     num_stages: 3
 
 _parallax_decode_split_kernel:
-  - META:
-      BN: 128
+  - META: {}
     num_warps: 4
     num_stages: 3
 

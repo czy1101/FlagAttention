@@ -29,8 +29,10 @@ class DeviceInfo:
     max_shared_mem: int
 
 
-@lru_cache(maxsize=1)
-def get_device_id() -> int:
+@lru_cache(maxsize=None)
+def get_device_id(device_index: int | None = None) -> int:
+    if device_index is not None:
+        return device_index
     try:
         return torch_device_fn.current_device()
     except Exception:
@@ -40,9 +42,9 @@ def get_device_id() -> int:
         return 0
 
 
-@lru_cache(maxsize=1)
-def get_device_properties():
-    device_id = get_device_id()
+@lru_cache(maxsize=None)
+def get_device_properties(device_index: int | None = None):
+    device_id = get_device_id(device_index)
     try:
         return torch_device_fn.get_device_properties(device_id)
     except Exception:
@@ -54,9 +56,9 @@ def get_device_properties():
         return None
 
 
-@lru_cache(maxsize=1)
-def get_device_capability() -> tuple[int, int]:
-    device_id = get_device_id()
+@lru_cache(maxsize=None)
+def get_device_capability(device_index: int | None = None) -> tuple[int, int]:
+    device_id = get_device_id(device_index)
     try:
         result = torch_device_fn.get_device_capability(device_id)
         if result is None:
@@ -81,13 +83,12 @@ def get_device_capability() -> tuple[int, int]:
         return (0, 0)
 
 
-@lru_cache(maxsize=1)
-def get_device_info() -> DeviceInfo:
-    props = get_device_properties()
+@lru_cache(maxsize=None)
+def get_device_info(device_index: int | None = None) -> DeviceInfo:
+    props = get_device_properties(device_index)
     l2_cache_size = None
     sm_count = None
     if props is not None:
-        l2_cache_size = None
         if hasattr(props, "L2_cache_size"):
             l2_cache_size = props.L2_cache_size
         elif hasattr(props, "l2_cache_size"):
@@ -107,7 +108,7 @@ def get_device_info() -> DeviceInfo:
             import triton
 
             triton_props = triton.runtime.driver.active.utils.get_device_properties(
-                get_device_id()
+                get_device_id(device_index)
             )
             if hasattr(triton_props, "get"):
                 max_shared_mem = triton_props.get("max_shared_mem")
@@ -133,20 +134,20 @@ def get_device_info() -> DeviceInfo:
         )
         max_shared_mem = 0
     return DeviceInfo(
-        device_id=get_device_id(),
+        device_id=get_device_id(device_index),
         l2_cache_size=l2_cache_size,
         sm_count=sm_count,
         max_shared_mem=max_shared_mem,
     )
 
 
-def get_l2_cache_size() -> int:
-    return get_device_info().l2_cache_size
+def get_l2_cache_size(device_index: int | None = None) -> int:
+    return get_device_info(device_index).l2_cache_size
 
 
-def get_sm_count() -> int:
-    return get_device_info().sm_count
+def get_sm_count(device_index: int | None = None) -> int:
+    return get_device_info(device_index).sm_count
 
 
-def get_max_shared_memory() -> int:
-    return get_device_info().max_shared_mem
+def get_max_shared_memory(device_index: int | None = None) -> int:
+    return get_device_info(device_index).max_shared_mem

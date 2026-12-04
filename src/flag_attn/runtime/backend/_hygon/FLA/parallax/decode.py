@@ -39,9 +39,6 @@ import triton.language as tl
 from flag_attn.runtime.backend._hygon.device_info import get_sm_count
 from flag_attn.runtime.backend._hygon.heuristics_config_utils import HEURISTICS_CONFIGS
 
-# Kept as an import-compatibility flag; this Decode implementation uses Triton
-# language primitives and does not require TLE.
-HAS_TLE = False
 # Triton 3.6 rejects ordinary Python globals referenced by @triton.jit.  This
 # must be an instantiated tl.constexpr (a type annotation is not sufficient).
 _LOG2E = tl.constexpr(1.4426950408889634)     # log2(e)
@@ -301,10 +298,11 @@ def _choose_num_splits(
     kv_len: int,
     block_n: int,
     max_splits: int,
+    device_index: int | None = None,
 ) -> int:
     """Split long scans only when the extra merge launch can fill idle CUs."""
     num_blocks = triton.cdiv(kv_len, block_n)
-    num_sms = get_sm_count()
+    num_sms = get_sm_count(device_index)
     min_kv_len = int(_DECODE_HEURISTICS.get("decode_min_split_kv_len", 512))
     target_waves = int(_DECODE_HEURISTICS.get("decode_target_waves", 2))
     min_tiles_per_split = int(
@@ -441,7 +439,7 @@ def parallax_attn_with_kvcache(
     # positions which are known to be inactive.
     num_splits = 1
     if seqused_k is None and window_left < 0:
-        num_splits = _choose_num_splits(batch_heads, L, block_n, max_splits)
+        num_splits = _choose_num_splits(batch_heads, L, block_n, max_splits, q.device.index)
 
     if num_splits == 1:
         _parallax_decode_kernel[(batch_heads,)](
