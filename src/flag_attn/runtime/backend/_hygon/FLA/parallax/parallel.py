@@ -79,9 +79,8 @@ def _make_parallax_configs(tile_pairs):
 
 # BT fixes the query-row grid. BS is tuned independently because FWD/DQR
 # accumulate over query rows, while DKV carries two [BS, BK] fp32 accumulators.
-# DQR additionally tries BS=16 for D=64 to relieve short-lived score-tile
-# pressure. Forward retains BS>=32 to limit loop overhead because it keeps two
-# output accumulators live.
+# DQR additionally tries BS=16 for BK=64 to reduce score-tile register pressure.
+# Forward excludes (BK, BS) = (64, 16) to limit loop overhead.
 _PARALLAX_DQR_TILES = (
     (16, 64),
     (16, 128),
@@ -1711,13 +1710,8 @@ def parallel_parallax_bwd_kernel_dkv_grouped(
     BS: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    """Accumulate all query heads in a GQA group directly into one KV head.
-
-    The decode kernel packs 2/4/8 query heads that share K/V into one CTA. For
-    training, packing the forward rows would create prohibitively large score
-    tiles, but dK/dV already has exactly one destination per KV head. Owning
-    that destination here removes the [B, T, HQ, K] staging tensors and their
-    separate reduction while loading each K/V tile only once per group.
+    """Accumulate dK/dV across query heads sharing a KV head.
+    Each CTA owns one KV tile and writes the shared-head gradients directly.
     """
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H

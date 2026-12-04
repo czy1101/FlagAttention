@@ -205,9 +205,7 @@ def _parallax_decode_split_kernel(
         m = m_new
 
     state_offset = i_bh * NUM_SPLITS + i_split
-    # m/d1/d2 deliberately retain shape (1,) throughout the online reduction.
-    # Triton 3.6 requires a block pointer tensor when storing a block value;
-    # a scalar pointer plus a one-element block is rejected.
+    # Match the shape-(1,) state tensors with shape-(1,) pointer tensors.
     state_ptr_offset = state_offset + tl.arange(0, 1)
     tl.store(partial_m + state_ptr_offset, m)
     tl.store(partial_d1 + state_ptr_offset, d1)
