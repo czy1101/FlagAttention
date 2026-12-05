@@ -73,8 +73,7 @@ chunk_gla_bwd_kernel_inter:
 - {META: {BK: 32, BV: 32}, num_warps: 4, num_stages: 3}
 - {META: {BK: 32, BV: 32}, num_warps: 8, num_stages: 4}
 
-# Curated launch settings for AttnRes. The first entry is selected directly
-# by the Hygon wrapper; this kernel does not run runtime autotuning.
+# Curated launch settings for AttnRes.
 _fused_attnres_fwd_kernel:
   - META: {}
     num_warps: 4
@@ -120,4 +119,25 @@ _moba_gather_q:
     num_stages: 1
   - META: {BLOCK_ROWS: 16, BYPASS_L1: true}
     num_warps: 8
+    num_stages: 1
+  
+# Curated Hygon Parallax decode launch settings. The single and split
+# kernels share the BN tile from _parallax_decode_kernel (see
+# _launch_config in decode.py); MAX_SPLITS caps the driver-level split
+# count chosen by _choose_num_splits.
+_parallax_decode_kernel:
+  - META:
+      BN: 128
+      MAX_SPLITS: 32
+    num_warps: 4
+    num_stages: 3
+
+_parallax_decode_split_kernel:
+  - META: {}
+    num_warps: 4
+    num_stages: 3
+
+_parallax_decode_merge_kernel:
+  - META: {}
+    num_warps: 4
     num_stages: 1
