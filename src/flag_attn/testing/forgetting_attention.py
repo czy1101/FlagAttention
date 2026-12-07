@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Shared Forgetting Attention cases, inputs, and reference adapters."""
+
 import importlib
 from functools import lru_cache
 
@@ -76,6 +78,7 @@ del _index, _row, _case
 DEFAULT_IDS = ("S001", "S003", "S011", "S024", "S031", "S034", "S064")
 DEFAULT_CASES = [case for case in CASES if case["id"] in DEFAULT_IDS]
 
+
 def case_id(case):
     return f'{case["id"]}-{case["dtype"]}-{case["reference_kind"]}'
 
@@ -99,7 +102,7 @@ def optimized_entry():
 
 @lru_cache(maxsize=1)
 def official_entry():
-    return importlib.import_module("flag_attn.forgetting.naive").forgetting_attention
+    return importlib.import_module("flag_attn").naive_forgetting_attention
 
 
 def call_optimized(inputs, case, threshold=-10.0, scale=None):
@@ -110,7 +113,8 @@ def call_optimized(inputs, case, threshold=-10.0, scale=None):
 
 def call_official(inputs, case, threshold=-10.0, scale=None):
     q, k, v, gate = inputs
-    # Include padding, GQA expansion, and output cropping in reference timing.
+    # Explicit adapter, NOT a claim that upstream natively supports these cases.
+    # All padding/repetition/cropping remains inside the timed reference call.
     d = case["D"]
     padded = 1 << (d - 1).bit_length()
     if d != padded:
@@ -122,34 +126,6 @@ def call_official(inputs, case, threshold=-10.0, scale=None):
                            sm_scale=case["scale"] if scale is None else scale,
                            adaptive_threshold=threshold)
     return out if d == padded else out[..., :d].contiguous()
-
-
-@torch.inference_mode()
-def mathematical_reference(inputs, case, query_chunk=64):
-    """Unpruned reference with FP32 reductions and bounded score memory."""
-    q, k, v, gate = inputs
-    b, m, hq, d = q.shape
-    n, hk = k.shape[1:3]
-    prefix = gate.transpose(1, 2).float().cumsum(-1)
-    out = torch.empty_like(q)
-    keys = torch.arange(n, device=q.device)
-    for head in range(hq):
-        kh = head // (hq // hk)
-        kt = k[:, :, kh].float().transpose(1, 2)
-        vt = v[:, :, kh].float()
-        for start in range(0, m, query_chunk):
-            end = min(start + query_chunk, m)
-            pos = n - m + torch.arange(start, end, device=q.device)
-            if m == 1:
-                # Round Q*K to the input dtype before FP32 reduction, as in the vector kernel.
-                products = (q[:, :1, head].float() * k[:, :, kh].float()).to(q.dtype)
-                scores = products.float().sum(-1)[:, None, :] * case["scale"]
-            else:
-                scores = torch.matmul(q[:, start:end, head].float(), kt) * case["scale"]
-            scores += prefix[:, head, pos, None] - prefix[:, head, None, :]
-            scores.masked_fill_(keys[None, None, :] > pos[None, :, None], -float("inf"))
-            out[:, start:end, head] = torch.matmul(scores.softmax(-1), vt).to(q.dtype)
-    return out
 
 
 def assert_bitwise(actual, expected):

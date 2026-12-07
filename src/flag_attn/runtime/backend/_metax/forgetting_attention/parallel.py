@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_attn.forgetting.launch import record_launch
 
 
 @triton.jit
@@ -33,7 +34,7 @@ def _fwd_kernel(
     stride_oz, stride_oh, stride_om, stride_ok,
     Z, H, M, N, P_SEQ,
     num_groups,
-    BLOCK_M: tl.constexpr, PRUNE_M: tl.constexpr, BLOCK_DMODEL: tl.constexpr, BLOCK_N: tl.constexpr, REAL_D: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_DMODEL: tl.constexpr, BLOCK_N: tl.constexpr, REAL_D: tl.constexpr,
     IS_CAUSAL: tl.constexpr, LARGER_M: tl.constexpr, HAS_SEQ_START: tl.constexpr,
     IS_ADAPTIVE: tl.constexpr,
     DIVISIBLE_M: tl.constexpr, DIVISIBLE_N: tl.constexpr,
@@ -72,10 +73,7 @@ def _fwd_kernel(
     # initialize pointer to m and l, fp32 for accumulators
     m_i = tl.full([BLOCK_M], value=-float("inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
-    if BLOCK_DMODEL == 128 and BLOCK_M > 1:
-        acc = tl.zeros([BLOCK_DMODEL, BLOCK_M], dtype=tl.float32)
-    else:
-        acc = tl.zeros([BLOCK_M, BLOCK_DMODEL], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_M, BLOCK_DMODEL], dtype=tl.float32)
 
     # load q
     if DIVISIBLE_M:
@@ -106,8 +104,8 @@ def _fwd_kernel(
         seq_start = 0
 
     if IS_ADAPTIVE:
-        # No need to multiple start_m by BLOCK_M here
-        START_INDEX += off_z * stride_start_index_z + off_h * stride_start_index_h + ((start_m * BLOCK_M) // PRUNE_M) * stride_start_index_mb
+        # Each query block shares one ACP start index.
+        START_INDEX += off_z * stride_start_index_z + off_h * stride_start_index_h + start_m * stride_start_index_mb
         start_index = tl.load(START_INDEX)
         lo = tl.maximum(start_index, lo)
     lo = (lo // BLOCK_N) * BLOCK_N
@@ -133,13 +131,7 @@ def _fwd_kernel(
             log_lambda_in = tl.load(log_lambda_in_ptrs, mask=mask_n, cache_modifier=".ca")
 
         # -- compute qk ---
-        if BLOCK_M > 1 and BLOCK_DMODEL == 128:
-            q0, q1 = tl.split(q.reshape(BLOCK_M, 2, 64).trans(0, 2, 1))
-            k0, k1 = tl.split(k.T.reshape(BLOCK_N, 2, 64).trans(0, 2, 1))
-            s_t = tl.dot(k0, q0.T, input_precision="ieee")
-            s_t = tl.dot(k1, q1.T, acc=s_t, input_precision="ieee")
-            s = s_t.T * qk_scale
-        elif BLOCK_M > 1:
+        if BLOCK_M > 1:
             s = tl.dot(q, k, input_precision="ieee") * qk_scale
         else:
             # (1, D), (D, T)
@@ -166,14 +158,10 @@ def _fwd_kernel(
 
 
         # -- scale and update acc: acc *= alpha[:, None]--
-        if BLOCK_DMODEL == 128 and BLOCK_M > 1:
-            acc *= alpha[None, :]
-            acc = tl.dot(v.T, p.to(input_dtype).T, acc=acc, input_precision="ieee")
-        elif BLOCK_M > 1:
-            acc *= alpha[:, None]
+        acc *= alpha[:, None]
+        if BLOCK_M > 1:
             acc += tl.dot(p.to(input_dtype), v, input_precision="ieee")
         else:
-            acc *= alpha[:, None]
             acc += tl.sum(p.T * v, axis=0, keep_dims=True)
 
         # -- update m_i and l_i --
@@ -183,9 +171,6 @@ def _fwd_kernel(
         k_ptrs += BLOCK_N * stride_kn
         v_ptrs += BLOCK_N * stride_vn
         log_lambda_in_ptrs += BLOCK_N * stride_log_lambda_n
-
-    if BLOCK_DMODEL == 128 and BLOCK_M > 1:
-        acc = acc.T
 
     # Normalize and write output
     if IS_CAUSAL and (LARGER_M or HAS_SEQ_START):
@@ -250,21 +235,15 @@ def _find_start_index_kernel(
         log_lambda_out_ptr += stride_log_lambda_n * BLOCK_M
 
 
-@triton.jit
-def _prefix_kernel(X, Y, N: tl.constexpr, H: tl.constexpr,
-                   XB: tl.constexpr, XH: tl.constexpr, XT: tl.constexpr,
-                   C: tl.constexpr):
-    h = tl.program_id(0)
-    b = tl.program_id(1)
-    i = tl.arange(0, C)
-    carry = tl.full((), 0, tl.float32)
-    for start in range(0, N, C):
-        t = start + i
-        x = tl.load(X + b * XB + h * XH + t * XT, t < N, other=0)
-        x = tl.where(i == 0, x + carry, x)
-        x = tl.cumsum(x)
-        tl.store(Y + (b * H + h) * N + t, x, t < N)
-        carry = tl.sum(tl.where(i == C - 1, x, 0), 0)
+def get_fwd_config(B, H, M, N, D, causal):
+    """Share ACP groups between the MetaX kernel and its Triton reference."""
+    assert causal, "Only causal attention is supported"
+    if M == 1:
+        return 1, min(128, max(16, triton.next_power_of_2(N))), 1, 4
+    if D <= 64:
+        return 64, 32, 1, 4
+    # More warps reduce register spilling for wider heads.
+    return 128, 32, 1, 8
 
 
 def parallel_forgetting_attn(
@@ -304,13 +283,10 @@ def parallel_forgetting_attn(
     ):
         raise NotImplementedError("adaptive_threshold must be None or a finite nonpositive scalar")
     block_d = triton.next_power_of_2(d)
-    bm = 1 if m == 1 else (64 if block_d <= 64 else 128)
-    compute_bm = 32 if m > 1 and block_d > 64 else bm
-    bn = min(128, max(16, triton.next_power_of_2(n))) if m == 1 else 32
+    bm, bn, num_stages, num_warps = get_fwd_config(b, h, m, n, d, True)
     with torch.cuda.device(q.device):
-        prefix = torch.empty((b, h, n), device=q.device, dtype=torch.float32)
-        _prefix_kernel[(h, b)](log_fgate, prefix, n, h, *log_fgate.stride(), 256,
-                               num_warps=4, enable_fp_fusion=False)
+        # Match the reference scan order for bitwise equality.
+        prefix = torch.cumsum(log_fgate, dim=-1, dtype=torch.float32)
         starts = torch.empty((b, h, triton.cdiv(m, bm)), device=q.device, dtype=torch.int32)
         if adaptive_threshold is not None:
             _find_start_index_kernel[(h, b)](
@@ -319,16 +295,20 @@ def parallel_forgetting_attn(
                 DIVISIBLE_M=m % bm == 0, DIVISIBLE_N=n % bn == 0, num_warps=1,
             )
         out = torch.empty((b, h, m, d), device=q.device, dtype=q.dtype)
-        _fwd_kernel[(triton.cdiv(m, compute_bm), h, b)](
+        grid = (triton.cdiv(m, bm), h, b)
+        compiled = _fwd_kernel[grid](
             q, k, v, prefix, None, starts, float(scale), out,
             *q.stride(), *k.stride(), *v.stride(), *prefix.stride(), *starts.stride(), *out.stride(),
             b, h, m, n, n - m, h // hk,
-            BLOCK_M=compute_bm, PRUNE_M=bm, BLOCK_N=bn, BLOCK_DMODEL=block_d, REAL_D=d,
+            BLOCK_M=bm, BLOCK_N=bn, BLOCK_DMODEL=block_d, REAL_D=d,
             IS_CAUSAL=True, LARGER_M=False, HAS_SEQ_START=False,
             IS_ADAPTIVE=adaptive_threshold is not None,
-            DIVISIBLE_M=m % compute_bm == 0, DIVISIBLE_N=n % bn == 0,
-            num_warps=4, num_stages=1,
+            DIVISIBLE_M=m % bm == 0, DIVISIBLE_N=n % bn == 0,
+            num_warps=num_warps, num_stages=num_stages,
         )
+        record_launch(_fwd_kernel, compiled, grid,
+                      dict(BLOCK_M=bm, BLOCK_N=bn,
+                           num_warps=num_warps, num_stages=num_stages))
     return out if head_first else out.transpose(1, 2)
 
 
