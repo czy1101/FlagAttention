@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 
 from .compat import HAS_TLE
-from flag_attn.FLA.index import prepare_chunk_offsets
+from flag_attn.FLA.index import prepare_chunk_offsets, prepare_chunk_indices
 from flag_attn.utils import check_shared_mem
 
 BKV_LIST = [32, 64] if check_shared_mem() else [16, 32]
@@ -22,6 +22,109 @@ NUM_STAGES = [2] if HAS_TLE else [2, 3, 4]
 @triton.jit
 def exp2(x):
     return tl.math.exp2(x.to(tl.float32))
+
+
+@triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
+@triton.autotune(
+    configs=[triton.Config({"BK": bk, "BV": bv}, num_warps=1, num_stages=2)
+             for bk in [32, 64] for bv in [32, 64]],
+    key=["BT", "K", "V"],
+)
+@triton.jit(do_not_specialize=["T"])
+def chunk_fwd_kernel_h_update(
+    k, v, gk, update, cu_seqlens, chunk_indices,
+    T, H: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+    BT: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+):
+    i_k, i_v, i_ch = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_c, i_h = i_ch // H, i_ch % H
+    if IS_VARLEN:
+        i_n = tl.load(chunk_indices + 2 * i_c).to(tl.int32)
+        i_t = tl.load(chunk_indices + 2 * i_c + 1).to(tl.int32)
+        bos = tl.load(cu_seqlens + i_n).to(tl.int32)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
+        length = eos - bos
+    else:
+        nt = tl.cdiv(T, BT)
+        i_n, i_t = i_c // nt, i_c % nt
+        bos, length = i_n * T, T
+    p_k = tl.make_block_ptr(
+        k + (bos * H + i_h) * K, (K, length), (1, H * K),
+        (i_k * BK, i_t * BT), (BK, BT), (0, 1),
+    )
+    p_v = tl.make_block_ptr(
+        v + (bos * H + i_h) * V, (length, V), (H * V, 1),
+        (i_t * BT, i_v * BV), (BT, BV), (1, 0),
+    )
+    p_g = tl.make_block_ptr(
+        gk + (bos * H + i_h) * K, (K, length), (1, H * K),
+        (i_k * BK, i_t * BT), (BK, BT), (0, 1),
+    )
+    last = tl.minimum((i_t + 1) * BT, length) - 1
+    rows = i_k * BK + tl.arange(0, BK)
+    g_last = tl.load(gk + (bos + last) * H * K + i_h * K + rows, rows < K, other=0.)
+    b_k = tl.load(p_k, boundary_check=(0, 1), padding_option="zero")
+    b_v = tl.load(p_v, boundary_check=(0, 1), padding_option="zero")
+    b_g = tl.load(p_g, boundary_check=(0, 1), padding_option="zero")
+    b_k = (b_k * exp2(g_last[:, None] - b_g)).to(b_k.dtype)
+    # Keep the previously validated transposed matmul orientation.
+    b_u = tl.trans(tl.dot(tl.trans(b_v), tl.trans(b_k)))
+    p_u = tl.make_block_ptr(
+        update + (i_c.to(tl.int64) * H + i_h) * K * V,
+        (K, V), (V, 1), (i_k * BK, i_v * BV), (BK, BV), (1, 0),
+    )
+    tl.store(p_u, b_u, boundary_check=(0, 1))
+
+
+@triton.heuristics({
+    "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+    "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
+    "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
+})
+@triton.autotune(
+    configs=[triton.Config({"BK": bk, "BV": bv}, num_warps=4, num_stages=2)
+             for bk in [8, 16, 32] for bv in [64, 128]],
+    key=["T", "H", "K", "V", "BT", "BS", "STATE_V_FIRST"],
+)
+@triton.jit(do_not_specialize=["T"])
+def chunk_fwd_kernel_h_walk(
+    update, gk, h, h0, ht, cu_seqlens, chunk_offsets, split_offsets,
+    T, H: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+    BT: tl.constexpr, BS: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr,
+    IS_VARLEN: tl.constexpr, USE_INITIAL_STATE: tl.constexpr,
+    STORE_FINAL_STATE: tl.constexpr, STATE_V_FIRST: tl.constexpr,
+):
+    i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_n, i_h = i_nh // H, i_nh % H
+    if IS_VARLEN:
+        bos = tl.load(cu_seqlens + i_n).to(tl.int32)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
+        length = eos - bos
+        bou = tl.load(chunk_offsets + i_n).to(tl.int32)
+        boh = tl.load(split_offsets + i_n).to(tl.int32)
+    else:
+        bos, length = i_n * T, T
+        bou, boh = i_n * tl.cdiv(T, BT), i_n * tl.cdiv(T, BS)
+    rows = i_k * BK + tl.arange(0, BK)
+    cols = i_v * BV + tl.arange(0, BV)
+    mask = (rows[:, None] < K) & (cols[None, :] < V)
+    canonical = rows[:, None] * V + cols[None, :]
+    stored = cols[None, :] * K + rows[:, None] if STATE_V_FIRST else canonical
+    b_h = tl.full((BK, BV), 0., tl.float32)
+    if USE_INITIAL_STATE:
+        b_h = tl.load(h0 + i_nh * K * V + stored, mask, other=0.).to(tl.float32)
+    for i_t in range(tl.cdiv(length, BT)):
+        if i_t % (BS // BT) == 0:
+            off_h = ((boh + i_t // (BS // BT)).to(tl.int64) * H + i_h) * K * V
+            tl.store(h + off_h + stored, b_h.to(h.dtype.element_ty), mask)
+        off_u = ((bou + i_t).to(tl.int64) * H + i_h) * K * V
+        b_u = tl.load(update + off_u + canonical, mask, other=0.)
+        last = tl.minimum((i_t + 1) * BT, length) - 1
+        b_g = tl.load(gk + (bos + last) * H * K + i_h * K + rows, rows < K, other=0.)
+        b_h = b_h * exp2(b_g)[:, None] + b_u
+    if STORE_FINAL_STATE:
+        tl.store(ht + i_nh * K * V + stored, b_h, mask)
 
 
 @triton.heuristics(
@@ -212,7 +315,7 @@ def chunk_fwd_kernel_h(
             b_h *= exp2(b_gv_last)[None, :]
             b_v = (b_v * exp2(b_gv_last[None, :] - b_gv)).to(b_v.dtype)
 
-        b_h += tl.dot(b_k, b_v)
+        b_h += tl.trans(tl.dot(tl.trans(b_v), tl.trans(b_k)))
 
     if STORE_FINAL_STATE:
         if STATE_V_FIRST:
@@ -496,6 +599,31 @@ def chunk_fwd_h(
 
     def grid(meta):
         return (triton.cdiv(K, meta["BK"]), triton.cdiv(V, meta["BV"]), N * H)
+
+    # Parallelize GLA's per-chunk matmuls, then retain the sequential state order.
+    if g is None and g_gamma is None and gk is not None and gv is None:
+        if cu_seqlens is None:
+            total_chunks = B * triton.cdiv(T, BT)
+            chunk_offsets, chunk_indices = None, None
+        else:
+            chunk_offsets = split_offsets if BS == BT else prepare_chunk_offsets(cu_seqlens, BT)
+            total_chunks = NS if BS == BT else chunk_offsets[-1].item()
+            chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+        update = torch.empty((total_chunks, H, K, V), device=k.device, dtype=torch.float32)
+
+        def update_grid(meta):
+            return (triton.cdiv(K, meta["BK"]), triton.cdiv(V, meta["BV"]), total_chunks * H)
+
+        chunk_fwd_kernel_h_update[update_grid](
+            k, v, gk, update, cu_seqlens, chunk_indices,
+            T, H, K, V, BT,
+        )
+        chunk_fwd_kernel_h_walk[grid](
+            update, gk, h, h0, ht, cu_seqlens, chunk_offsets, split_offsets,
+            T, H, K, V, BT, BS, STATE_V_FIRST=state_v_first,
+            enable_fp_fusion=False,
+        )
+        return h, ht
 
     chunk_fwd_kernel_h[grid](
         k=k,

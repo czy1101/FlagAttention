@@ -145,7 +145,7 @@ def chunk_gla_fwd_A_kernel_intra_sub_inter(
         b_gk = tl.load(p_gk, boundary_check=(0, 1))
         b_kg = b_k * exp2(b_gn[:, None] - b_gk)
         # [BC, BC] using tf32 to improve precision here.
-        b_A += tl.dot(b_qg, b_kg)
+        b_A += tl.trans(tl.dot(tl.trans(b_kg), tl.trans(b_qg)))
 
     p_A = tl.make_block_ptr(
         A + (bos * H + i_h) * BT,
@@ -820,7 +820,7 @@ def chunk_gla_bwd_kernel_intra(
             # [BC, BC]
             b_dA = tl.load(p_dA, boundary_check=(0, 1))
 
-            b_dq += tl.dot(b_dA, b_kg)
+            b_dq += tl.trans(tl.dot(tl.trans(b_kg), tl.trans(b_dA)))
         b_dq *= exp2(b_g - b_gn[None, :])
     o_i = tl.arange(0, BC)
     m_dA = (i_t * BT + i_i * BC + tl.arange(0, BC)) < T
@@ -1146,7 +1146,7 @@ def chunk_gla_bwd_kernel_dv(
         b_k = (b_k * b_gn).to(b_k.dtype)
         # [BT, BV]
         # (SY 09/17) it is ok to have bf16 interchunk gradient contribution here
-        b_dv += tl.dot(b_k, b_dh.to(b_k.dtype))
+        b_dv += tl.trans(tl.dot(tl.trans(b_dh.to(b_k.dtype)), tl.trans(b_k)))
 
     tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), boundary_check=(0, 1))
 
