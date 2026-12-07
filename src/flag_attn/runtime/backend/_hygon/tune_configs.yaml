@@ -145,88 +145,261 @@ _parallax_decode_merge_kernel:
 # BS is tuned independently of BT.
 # DQR includes (BK, BS) = (64, 16); forward excludes this tile.
 parallel_parallax_fwd_kernel:
-  - META:
-      - {BK: 16, BS: 64}
-      - {BK: 16, BS: 128}
-      - {BK: 32, BS: 32}
-      - {BK: 32, BS: 64}
-      - {BK: 32, BS: 128}
-    launch_configs: &parallax_launch_std
-      - {num_warps: 4, num_stages: 1}
-      - {num_warps: 4, num_stages: 2}
-      - {num_warps: 8, num_stages: 1}
-      - {num_warps: 8, num_stages: 2}
-  - META:
-      - {BK: 64, BS: 32}
-      - {BK: 64, BS: 64}
-      - {BK: 64, BS: 128}
-    launch_configs: &parallax_launch_bk64
-      - {num_warps: 2, num_stages: 2}
-      - {num_warps: 4, num_stages: 1}
-      - {num_warps: 4, num_stages: 2}
-      - {num_warps: 8, num_stages: 2}
-  - META:
-      - {BK: 128, BS: 32}
-      - {BK: 128, BS: 64}
-      - {BK: 128, BS: 128}
-      - {BK: 256, BS: 16}
-      - {BK: 256, BS: 32}
-      - {BK: 256, BS: 64}
-      - {BK: 256, BS: 128}
-    launch_configs: *parallax_launch_std
+- {META: {BK: 16, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 16, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 16, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 16, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 16, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 16, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 16, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 16, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 32, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 32, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 32, BS: 32}, num_warps: 8, num_stages: 1}
+- {META: {BK: 32, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 32, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 32, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 32, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 32, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 32, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 32, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 32, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 32, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 64, BS: 32}, num_warps: 2, num_stages: 2}
+- {META: {BK: 64, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 64, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 64, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 64, BS: 64}, num_warps: 2, num_stages: 2}
+- {META: {BK: 64, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 64, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 64, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 64, BS: 128}, num_warps: 2, num_stages: 2}
+- {META: {BK: 64, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 64, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 64, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 128, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 128, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 128, BS: 32}, num_warps: 8, num_stages: 1}
+- {META: {BK: 128, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 128, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 128, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 128, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 128, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 128, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 128, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 128, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 128, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 16}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 16}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 16}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 16}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 32}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 128}, num_warps: 8, num_stages: 2}
 
-parallel_parallax_bwd_kernel_dqr_fused: &parallax_dqr_groups
-  - META:
-      - {BK: 16, BS: 64}
-      - {BK: 16, BS: 128}
-      - {BK: 32, BS: 32}
-      - {BK: 32, BS: 64}
-      - {BK: 32, BS: 128}
-    launch_configs: *parallax_launch_std
-  - META:
-      - {BK: 64, BS: 16}
-    launch_configs: &parallax_launch_narrow
-      - {num_warps: 2, num_stages: 1}
-      - {num_warps: 2, num_stages: 2}
-      - {num_warps: 4, num_stages: 1}
-      - {num_warps: 4, num_stages: 2}
-  - META:
-      - {BK: 64, BS: 32}
-      - {BK: 64, BS: 64}
-      - {BK: 64, BS: 128}
-    launch_configs: *parallax_launch_bk64
-  - META:
-      - {BK: 128, BS: 32}
-      - {BK: 128, BS: 64}
-      - {BK: 128, BS: 128}
-      - {BK: 256, BS: 16}
-      - {BK: 256, BS: 32}
-      - {BK: 256, BS: 64}
-      - {BK: 256, BS: 128}
-    launch_configs: *parallax_launch_std
+parallel_parallax_bwd_kernel_dqr_fused:
+- {META: {BK: 16, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 16, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 16, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 16, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 16, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 16, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 16, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 16, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 32, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 32, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 32, BS: 32}, num_warps: 8, num_stages: 1}
+- {META: {BK: 32, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 32, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 32, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 32, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 32, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 32, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 32, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 32, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 32, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 64, BS: 16}, num_warps: 2, num_stages: 1}
+- {META: {BK: 64, BS: 16}, num_warps: 2, num_stages: 2}
+- {META: {BK: 64, BS: 16}, num_warps: 4, num_stages: 1}
+- {META: {BK: 64, BS: 16}, num_warps: 4, num_stages: 2}
+- {META: {BK: 64, BS: 32}, num_warps: 2, num_stages: 2}
+- {META: {BK: 64, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 64, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 64, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 64, BS: 64}, num_warps: 2, num_stages: 2}
+- {META: {BK: 64, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 64, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 64, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 64, BS: 128}, num_warps: 2, num_stages: 2}
+- {META: {BK: 64, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 64, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 64, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 128, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 128, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 128, BS: 32}, num_warps: 8, num_stages: 1}
+- {META: {BK: 128, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 128, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 128, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 128, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 128, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 128, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 128, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 128, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 128, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 16}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 16}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 16}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 16}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 32}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 128}, num_warps: 8, num_stages: 2}
 
-parallel_parallax_bwd_kernel_dqr: *parallax_dqr_groups
+parallel_parallax_bwd_kernel_dqr:
+- {META: {BK: 16, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 16, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 16, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 16, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 16, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 16, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 16, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 16, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 32, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 32, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 32, BS: 32}, num_warps: 8, num_stages: 1}
+- {META: {BK: 32, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 32, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 32, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 32, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 32, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 32, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 32, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 32, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 32, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 64, BS: 16}, num_warps: 2, num_stages: 1}
+- {META: {BK: 64, BS: 16}, num_warps: 2, num_stages: 2}
+- {META: {BK: 64, BS: 16}, num_warps: 4, num_stages: 1}
+- {META: {BK: 64, BS: 16}, num_warps: 4, num_stages: 2}
+- {META: {BK: 64, BS: 32}, num_warps: 2, num_stages: 2}
+- {META: {BK: 64, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 64, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 64, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 64, BS: 64}, num_warps: 2, num_stages: 2}
+- {META: {BK: 64, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 64, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 64, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 64, BS: 128}, num_warps: 2, num_stages: 2}
+- {META: {BK: 64, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 64, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 64, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 128, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 128, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 128, BS: 32}, num_warps: 8, num_stages: 1}
+- {META: {BK: 128, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 128, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 128, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 128, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 128, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 128, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 128, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 128, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 128, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 16}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 16}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 16}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 16}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 32}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 128}, num_warps: 8, num_stages: 2}
 
 parallel_parallax_bwd_kernel_dkv:
-  - META:
-      - {BK: 16, BS: 64}
-      - {BK: 16, BS: 128}
-      - {BK: 32, BS: 32}
-      - {BK: 32, BS: 64}
-      - {BK: 32, BS: 128}
-    launch_configs: *parallax_launch_std
-  - META:
-      - {BK: 64, BS: 32}
-      - {BK: 64, BS: 64}
-      - {BK: 64, BS: 128}
-    launch_configs: *parallax_launch_bk64
-  - META:
-      - {BK: 128, BS: 16}
-      - {BK: 128, BS: 32}
-      - {BK: 128, BS: 64}
-      - {BK: 128, BS: 128}
-      - {BK: 256, BS: 16}
-      - {BK: 256, BS: 32}
-      - {BK: 256, BS: 64}
-      - {BK: 256, BS: 128}
-    launch_configs: *parallax_launch_std
+- {META: {BK: 16, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 16, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 16, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 16, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 16, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 16, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 16, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 16, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 32, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 32, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 32, BS: 32}, num_warps: 8, num_stages: 1}
+- {META: {BK: 32, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 32, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 32, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 32, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 32, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 32, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 32, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 32, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 32, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 64, BS: 32}, num_warps: 2, num_stages: 2}
+- {META: {BK: 64, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 64, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 64, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 64, BS: 64}, num_warps: 2, num_stages: 2}
+- {META: {BK: 64, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 64, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 64, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 64, BS: 128}, num_warps: 2, num_stages: 2}
+- {META: {BK: 64, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 64, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 64, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 128, BS: 16}, num_warps: 4, num_stages: 1}
+- {META: {BK: 128, BS: 16}, num_warps: 4, num_stages: 2}
+- {META: {BK: 128, BS: 16}, num_warps: 8, num_stages: 1}
+- {META: {BK: 128, BS: 16}, num_warps: 8, num_stages: 2}
+- {META: {BK: 128, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 128, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 128, BS: 32}, num_warps: 8, num_stages: 1}
+- {META: {BK: 128, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 128, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 128, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 128, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 128, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 128, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 128, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 128, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 128, BS: 128}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 16}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 16}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 16}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 16}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 32}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 32}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 32}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 64}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 64}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 64}, num_warps: 8, num_stages: 2}
+- {META: {BK: 256, BS: 128}, num_warps: 4, num_stages: 1}
+- {META: {BK: 256, BS: 128}, num_warps: 4, num_stages: 2}
+- {META: {BK: 256, BS: 128}, num_warps: 8, num_stages: 1}
+- {META: {BK: 256, BS: 128}, num_warps: 8, num_stages: 2}

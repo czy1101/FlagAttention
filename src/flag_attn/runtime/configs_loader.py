@@ -22,61 +22,6 @@ import yaml
 from .backend import get_backend_name
 
 
-def _expand_config_entries(entries, op_name):
-# Expand grouped entries in group, META, then launch_configs order.
-# Legacy entries pass through unchanged; expanded entries use separate dicts.
-    expanded = []
-    for index, entry in enumerate(entries):
-        if not isinstance(entry, dict):
-            raise ValueError(
-                f"{op_name}: config entry #{index} must be a mapping, "
-                f"got {entry!r}"
-            )
-        meta = entry.get("META")
-        if isinstance(meta, list):
-            launch_configs = entry.get("launch_configs")
-            if not isinstance(launch_configs, list) or not launch_configs:
-                raise ValueError(
-                    f"{op_name}: config entry #{index} with a grouped META "
-                    f"list requires a non-empty launch_configs list"
-                )
-            if not meta:
-                raise ValueError(
-                    f"{op_name}: config entry #{index} has an empty META "
-                    f"group"
-                )
-            for meta_index, meta_item in enumerate(meta):
-                if not isinstance(meta_item, dict):
-                    raise ValueError(
-                        f"{op_name}: config entry #{index} "
-                        f"META[{meta_index}] must be a mapping, "
-                        f"got {meta_item!r}"
-                    )
-                for launch_index, launch in enumerate(launch_configs):
-                    if not isinstance(launch, dict):
-                        raise ValueError(
-                            f"{op_name}: config entry #{index} "
-                            f"launch_configs[{launch_index}] must be a "
-                            f"mapping, got {launch!r}"
-                        )
-                    flat = dict(launch)
-                    flat["META"] = dict(meta_item)
-                    expanded.append(flat)
-        elif "launch_configs" in entry:
-            raise ValueError(
-                f"{op_name}: config entry #{index} uses launch_configs "
-                f"without a grouped META list"
-            )
-        elif meta is None or isinstance(meta, dict):
-            expanded.append(entry)
-        else:
-            raise ValueError(
-                f"{op_name}: config entry #{index} META must be a mapping "
-                f"or a list of mappings, got {meta!r}"
-            )
-    return expanded
-
-
 class TunedConfigLoader:
     def __init__(self, backend: str | None = None):
         backend = backend or get_backend_name()
@@ -93,10 +38,7 @@ class TunedConfigLoader:
     @lru_cache(maxsize=None)
     def get_tuned_config(self, op_name: str) -> list[triton.Config]:
         result = []
-        entries = _expand_config_entries(
-            self._configs.get(op_name, []), op_name
-        )
-        for entry in entries:
+        for entry in self._configs.get(op_name, []):
             kwargs = {}
             for name in ("num_warps", "num_stages", "num_ctas", "maxnreg"):
                 if name in entry and name in self._config_parameters:
