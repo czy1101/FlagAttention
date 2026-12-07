@@ -23,16 +23,8 @@ from .backend import get_backend_name
 
 
 def _expand_config_entries(entries, op_name):
-    """Expand grouped config entries into flat per-config entry mappings.
-
-    Legacy format: each entry maps META (a dict) plus launch parameters at
-    the top level; such entries pass through unchanged. Grouped format: each
-    entry maps META (a list of dicts) and launch_configs (a list of dicts);
-    it expands in group order, then META order, then launch_configs order,
-    and every produced entry gets its own copies of the launch parameters
-    and the META dict, so loaded results stay isolated from the YAML data
-    and from each other.
-    """
+# Expand grouped entries in group, META, then launch_configs order.
+# Legacy entries pass through unchanged; expanded entries use separate dicts.
     expanded = []
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
