@@ -31,6 +31,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_attn.runtime import get_tuned_config
 from flag_attn.runtime.backend._hygon.FLA.index import prepare_chunk_indices
 from flag_attn.runtime.backend._hygon.device_info import (
     get_max_shared_memory,
@@ -53,78 +54,18 @@ def _block_size(head_dim: int, device_index: int) -> int:
     return 64
 
 
-def _make_parallax_configs(tile_pairs):
-    """Build independent autotune spaces for each long-sequence pass."""
-    configs = []
-    for block_k, block_s in tile_pairs:
-        if block_k == 64 and block_s == 16:
-            # A narrow score tile is specifically useful when long-sequence
-            # kernels hit the 255-register ceiling. One-stage variants keep
-            # its shared-memory footprint low enough for more resident CTAs.
-            launch_configs = ((2, 1), (2, 2), (4, 1), (4, 2))
-        elif block_k == 64:
-            launch_configs = ((2, 2), (4, 1), (4, 2), (8, 2))
-        else:
-            launch_configs = ((4, 1), (4, 2), (8, 1), (8, 2))
-        for num_warps, num_stages in launch_configs:
-            configs.append(
-                triton.Config(
-                    {"BK": block_k, "BS": block_s},
-                    num_warps=num_warps,
-                    num_stages=num_stages,
-                )
-            )
-    return configs
-
-
-# BT fixes the query-row grid. BS is tuned independently because FWD/DQR
-# accumulate over query rows, while DKV carries two [BS, BK] fp32 accumulators.
-# DQR additionally tries BS=16 for BK=64 to reduce score-tile register pressure.
-# Forward excludes (BK, BS) = (64, 16) to limit loop overhead.
-_PARALLAX_DQR_TILES = (
-    (16, 64),
-    (16, 128),
-    (32, 32),
-    (32, 64),
-    (32, 128),
-    (64, 16),
-    (64, 32),
-    (64, 64),
-    (64, 128),
-    (128, 32),
-    (128, 64),
-    (128, 128),
-    (256, 16),
-    (256, 32),
-    (256, 64),
-    (256, 128),
-)
-
-_PARALLAX_FWD_TILES = tuple(tile for tile in _PARALLAX_DQR_TILES if tile != (64, 16))
-
-_PARALLAX_DKV_TILES = (
-    (16, 64),
-    (16, 128),
-    (32, 32),
-    (32, 64),
-    (32, 128),
-    (64, 32),
-    (64, 64),
-    (64, 128),
-    (128, 16),
-    (128, 32),
-    (128, 64),
-    (128, 128),
-    (256, 16),
-    (256, 32),
-    (256, 64),
-    (256, 128),
-)
-
-PARALLAX_FWD_CONFIGS = _make_parallax_configs(_PARALLAX_FWD_TILES)
-PARALLAX_DQR_CONFIGS = _make_parallax_configs(_PARALLAX_DQR_TILES)
-PARALLAX_DQR_SPLIT_CONFIGS = _make_parallax_configs(_PARALLAX_DQR_TILES)
-PARALLAX_DKV_CONFIGS = _make_parallax_configs(_PARALLAX_DKV_TILES)
+# Autotune candidates for each long-sequence pass load from the Parallax
+# section of tune_configs.yaml. Keys mirror the tuned kernel:
+# PARALLAX_DQR_CONFIGS tunes parallel_parallax_bwd_kernel_dqr_fused while
+# PARALLAX_DQR_SPLIT_CONFIGS tunes parallel_parallax_bwd_kernel_dqr; the two
+# keys hold identical candidates but stay separate so both autotuners keep
+# independent config lists, matching the two lists this module built before
+# the migration. PARALLAX_DKV_CONFIGS is shared by the dkv and dkv_grouped
+# kernels through one key, mirroring the previously shared config list.
+PARALLAX_FWD_CONFIGS = get_tuned_config("parallel_parallax_fwd_kernel")
+PARALLAX_DQR_CONFIGS = get_tuned_config("parallel_parallax_bwd_kernel_dqr_fused")
+PARALLAX_DQR_SPLIT_CONFIGS = get_tuned_config("parallel_parallax_bwd_kernel_dqr")
+PARALLAX_DKV_CONFIGS = get_tuned_config("parallel_parallax_bwd_kernel_dkv")
 PARALLAX_PREPROCESS_CONFIGS = [
     triton.Config(
         {"BP": block_p},
