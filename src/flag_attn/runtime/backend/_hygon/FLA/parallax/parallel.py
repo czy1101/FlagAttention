@@ -54,14 +54,8 @@ def _block_size(head_dim: int, device_index: int) -> int:
     return 64
 
 
-# Autotune candidates for each long-sequence pass load from the Parallax
-# section of tune_configs.yaml. Keys mirror the tuned kernel:
-# PARALLAX_DQR_CONFIGS tunes parallel_parallax_bwd_kernel_dqr_fused while
-# PARALLAX_DQR_SPLIT_CONFIGS tunes parallel_parallax_bwd_kernel_dqr; the two
-# keys hold identical candidates but stay separate so both autotuners keep
-# independent config lists, matching the two lists this module built before
-# the migration. PARALLAX_DKV_CONFIGS is shared by the dkv and dkv_grouped
-# kernels through one key, mirroring the previously shared config list.
+# Load Parallax autotune candidates from tune_configs.yaml.
+# DQR variants use separate config lists; DKV variants share one.
 PARALLAX_FWD_CONFIGS = get_tuned_config("parallel_parallax_fwd_kernel")
 PARALLAX_DQR_CONFIGS = get_tuned_config("parallel_parallax_bwd_kernel_dqr_fused")
 PARALLAX_DQR_SPLIT_CONFIGS = get_tuned_config("parallel_parallax_bwd_kernel_dqr")
