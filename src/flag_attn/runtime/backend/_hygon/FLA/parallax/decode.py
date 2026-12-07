@@ -37,6 +37,8 @@ import triton
 import triton.language as tl
 
 from flag_attn.runtime.backend._hygon.device_info import get_sm_count
+"""Read the curated Hygon decode launch from the backend tuning file."""
+from flag_attn.runtime import get_tuned_config
 
 # Make log2(e) available to JIT kernels as a compile-time constant.
 _LOG2E = tl.constexpr(1.4426950408889634)
@@ -265,8 +267,6 @@ def _parallax_decode_merge_kernel(
 
 
 def _launch_config() -> tuple[int, ...]:
-    """Read the curated Hygon decode launch from the backend tuning file."""
-    from flag_attn.runtime import get_tuned_config
 
     def first(name):
         configs = get_tuned_config(name)
