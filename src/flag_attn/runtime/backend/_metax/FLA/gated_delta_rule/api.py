@@ -1,7 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Normalize GDN inputs and dispatch prefill to the MetaX kernels."""
+"""MetaX GDN API: validate layouts, normalize inputs, and dispatch native kernels."""
+
 
 from .layout import contiguous
 

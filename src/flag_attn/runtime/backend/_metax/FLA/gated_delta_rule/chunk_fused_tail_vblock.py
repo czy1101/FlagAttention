@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# Value-tiled fused state and output kernel for K=V=BT=64.
+# V-blocked fused tail for the official K=V=BT=64 chunk_gated_delta_rule path.
 
 import torch
 import triton

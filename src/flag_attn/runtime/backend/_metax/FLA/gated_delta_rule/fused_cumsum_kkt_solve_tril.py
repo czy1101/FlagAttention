@@ -1,8 +1,8 @@
 # Copyright 2026 FlagOS Contributors
-# SPDX-License-Identifier: Apache-2.0
 
 # Copyright (c) 2025 FlagGems. All rights reserved.
-# Chunkwise gate scan and triangular solve adapted from FlagGems.
+# Fused cumsum + KKT + solve_tril for chunk_gated_delta_rule. Returns g_out, A_inv; w_u is separate.
+# License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
 
 from __future__ import annotations
 

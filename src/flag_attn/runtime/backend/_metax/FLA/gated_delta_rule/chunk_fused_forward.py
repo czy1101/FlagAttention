@@ -1,10 +1,8 @@
 # Copyright 2026 FlagOS Contributors
-# SPDX-License-Identifier: Apache-2.0 AND MIT
 
-# Derived from flash-linear-attention (MIT). See ../LICENSE.flash-linear-attention.
+# This file contains code derived from the flash-linear-attention project.
+# The original source code is licensed under the MIT license.
 # Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
-
-"""Optional fused W/U, state and output kernel for two-kernel prefill."""
 
 import os
 

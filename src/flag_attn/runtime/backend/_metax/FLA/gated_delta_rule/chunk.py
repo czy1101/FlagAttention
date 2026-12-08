@@ -1,10 +1,12 @@
 # Copyright 2026 FlagOS Contributors
-# SPDX-License-Identifier: Apache-2.0 AND MIT
 
-# Derived from flash-linear-attention (MIT). See ../LICENSE.flash-linear-attention.
+# This file contains code copied from the flash-linear-attention project.
+# The original source code was licensed under the MIT license and included
+# the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
+# ruff: noqa: E501
 
-"""Prepare chunks, reconstruct W/U, and dispatch the state and output kernels."""
+"""Native GDN pipeline: preprocess, recompute W/U, update state, project output."""
 
 import logging
 

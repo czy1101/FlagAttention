@@ -1,10 +1,14 @@
 # Copyright 2026 FlagOS Contributors
-# SPDX-License-Identifier: Apache-2.0 AND MIT
 
-# Derived from flash-linear-attention (MIT). See ../LICENSE.flash-linear-attention.
+# This file contains code copied from the flash-linear-attention project.
+# The original source code was licensed under the MIT license and included
+# the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
-"""Reconstruct chunkwise W and U from the triangular inverse and gated inputs."""
+# ruff: noqa: E501
+
+
+"""Native Triton recomputation of the chunkwise W and U matrices."""
 
 import os
 
