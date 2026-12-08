@@ -1,6 +1,6 @@
-# This file contains code copied from the flash-linear-attention project.
-# The original source code was licensed under the MIT license and included
-# the following copyright notice:
+# Copyright 2026 FlagOS Contributors
+
+# Derived from flash-linear-attention (MIT). See LICENSE.flash-linear-attention.
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 # ruff: noqa: E501
 
@@ -14,9 +14,7 @@ from flag_attn.FLA.utils import exp
 from flag_attn.FLA.utils import use_cuda_graph
 
 NUM_WARPS = [2, 4, 8, 16]
-# MACA multi-stage pipelining keeps the unrolled K-block operands live in
-# shared memory. Use one stage on MetaX so large head dimensions fit C550's
-# 64 KiB limit. The generic backend keeps its original tuning space.
+# Multiple stages can exceed C550's 64 KiB of shared memory with unrolled K tiles.
 NUM_STAGES = [1]
 
 
@@ -106,7 +104,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         boh = i_n * NT
 
     tl.static_assert(K <= 4 * BK)
-    # [BK, BV]
     b_h1 = tl.zeros([BK, BV], dtype=tl.float32)
     if K > BK:
         b_h2 = tl.zeros([BK, BV], dtype=tl.float32)
@@ -115,7 +112,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     if K > 3 * BK:
         b_h4 = tl.zeros([BK, BV], dtype=tl.float32)
 
-    # calculate offset
     h += ((boh * H + i_h) * K * V).to(tl.int64)
     v += ((bos * H + i_h) * V).to(tl.int64)
     k += ((bos * Hg + i_h // (H // Hg)) * K).to(tl.int64)
@@ -131,7 +127,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     if STORE_FINAL_STATE:
         ht = ht + i_nh * K * V
 
-    # load initial state
     if USE_INITIAL_STATE:
         p_h0_1 = tl.make_block_ptr(h0, (K, V), (V, 1), (0, i_v * BV), (BK, BV), (1, 0))
         b_h1 += tl.load(p_h0_1, boundary_check=(0, 1), padding_option="zero").to(tl.float32)
@@ -151,7 +146,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             )
             b_h4 += tl.load(p_h0_4, boundary_check=(0, 1), padding_option="zero").to(tl.float32)
 
-    # main recurrence
     for i_t in range(NT):
         p_h1 = tl.make_block_ptr(
             h + i_t * stride_h, (K, V), (V, 1), (0, i_v * BV), (BK, BV), (1, 0)
@@ -302,7 +296,6 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             )
             b_k = tl.load(p_k, boundary_check=(0, 1), padding_option="zero")
             b_h4 += tl.dot(b_k, b_v)
-    # epilogue
     if STORE_FINAL_STATE:
         p_ht = tl.make_block_ptr(ht, (K, V), (V, 1), (0, i_v * BV), (BK, BV), (1, 0))
         tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
@@ -331,12 +324,10 @@ def chunk_gated_delta_rule_fwd_h(
     gk: torch.Tensor | None = None,
     initial_state: torch.Tensor | None = None,
     output_final_state: bool = False,
-    chunk_size: int = 64,  # SY: remove this argument and force chunk size 64?
+    chunk_size: int = 64,
     save_new_value: bool = True,
     cu_seqlens: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # This kernel is slightly different from fla to support Q/K with different head numbers.
-    # In fla, Q/K always have the same head number, so Hg is always equal to H.
     B, T, Hg, K, V = *k.shape, u.shape[-1]
     H = u.shape[-2]
     BT = chunk_size
@@ -346,7 +337,6 @@ def chunk_gated_delta_rule_fwd_h(
         if cu_seqlens is not None
         else None
     )
-    # N: the actual number of sequences in the batch with either equal or variable lengths
     if cu_seqlens is None:
         N, NT, chunk_offsets = B, triton.cdiv(T, BT), None
         chunks_per_sequence = NT

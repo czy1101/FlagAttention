@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# Direct recurrent forward kernel for short gated delta rule sequences.
+# Short sequences can use the token recurrence directly and skip the triangular solve.
 
 from __future__ import annotations
 

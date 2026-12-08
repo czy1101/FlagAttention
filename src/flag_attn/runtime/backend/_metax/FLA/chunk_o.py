@@ -1,6 +1,6 @@
-# This file contains code copied from the flash-linear-attention project.
-# The original source code was licensed under the MIT license and included
-# the following copyright notice:
+# Copyright 2026 FlagOS Contributors
+
+# Derived from flash-linear-attention (MIT). See LICENSE.flash-linear-attention.
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
 # ruff: noqa: E501
@@ -22,8 +22,7 @@ from flag_attn.FLA.utils import FLA_GDN_FIX_BT, exp
     }
 )
 @libtuner(
-    # C550 has 64 KiB of shared memory. Keep the output tiles local to this
-    # backend: the generic tuning table has no MetaX BK/BV configurations.
+    # Wide V tiles use one stage to fit C550's 64 KiB of shared memory.
     configs=[
         triton.Config(
             {"BK": bk, "BV": bv, "SPLIT_QK": False},
@@ -86,7 +85,6 @@ def chunk_fwd_kernel_o(
         i_tg = i_b * NT + i_t
         bos, eos = i_b * T, i_b * T + T
 
-    # offset calculation
     q += (bos * Hg + i_h // (H // Hg)) * K
     k += (bos * Hg + i_h // (H // Hg)) * K
     v += (bos * H + i_h) * V
@@ -152,8 +150,6 @@ def chunk_fwd_kernel_o(
     )
     b_v = tl.load(p_v, boundary_check=(0, 1), padding_option="zero")
 
-    # to fix mma -> mma layout conversion
-    # already solved by triton v3.2 or higher
     b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), boundary_check=(0, 1))
 
@@ -163,7 +159,7 @@ def chunk_fwd_o(
     k: torch.Tensor,
     v: torch.Tensor,
     h: torch.Tensor,
-    g: torch.Tensor | None = None,  # cumsum of log decay
+    g: torch.Tensor | None = None,  # per-chunk log-decay prefix sum
     scale: float | None = None,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
@@ -181,8 +177,7 @@ def chunk_fwd_o(
     o = torch.empty_like(v)
 
     def grid(meta):
-        # In varlen mode chunk_indices owns the sequence mapping and the batch
-        # id derived from i_bh is unused; use H programs to avoid duplicate work.
+        # Packed chunk indices already select the sequence, so the head grid has size H.
         return (
             triton.cdiv(V, meta["BV"]),
             NT,

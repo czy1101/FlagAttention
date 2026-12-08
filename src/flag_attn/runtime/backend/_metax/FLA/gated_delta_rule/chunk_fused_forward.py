@@ -1,29 +1,10 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0 AND MIT
-#
-# MetaX adaptations by FlagOS Contributors are licensed under Apache-2.0.
-# Portions derived from flash-linear-attention retain the MIT notice below.
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
-#
-# Permission is hereby granted, free of charge, to any person obtaining a copy
-# of this software and associated documentation files (the "Software"), to deal
-# in the Software without restriction, including without limitation the rights
-# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-# copies of the Software, and to permit persons to whom the Software is
-# furnished to do so, subject to the following conditions:
-#
-# The above copyright notice and this permission notice shall be included in
-# all copies or substantial portions of the Software.
-#
-# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-# THE SOFTWARE.
 
-# Fused recurrent forward kernel for MetaX gated delta rule.
+# Derived from flash-linear-attention (MIT). See ../LICENSE.flash-linear-attention.
+# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+
+"""Optional fused W/U, state and output kernel for two-kernel prefill."""
 
 import os
 
@@ -35,8 +16,6 @@ from flag_attn.FLA.compat import libentry, libtuner
 from flag_attn.FLA.utils import SUPPRESS_LEVEL
 
 TWO_KERNEL_TLE_ENV = "FLAG_ATTN_CHUNK_GDR_TWO_KERNEL_TLE"
-# The fused recurrence is retained; MetaX uses ordinary Triton loads instead
-# of the unavailable asynchronous TLE load API.
 HAS_TWO_KERNEL_TRITON = True
 
 
@@ -50,11 +29,9 @@ def can_use_two_kernel_fused_forward(
     output_final_state: bool,
     cu_seqlens: torch.Tensor | None,
 ) -> bool:
-    # Ordinary loads preserve correctness but lose the asynchronous overlap.
-    # C550 paired measurements favor the staged path; retain this kernel
-    # as an explicit opt-in for further tuning.
     if SUPPRESS_LEVEL >= 3:
         return False
+    # With synchronous loads, the staged path benchmarks faster on C550.
     enabled = os.environ.get(TWO_KERNEL_TLE_ENV, "0").lower()
     if not (HAS_TWO_KERNEL_TRITON and enabled not in {"0", "false", "off", "no"}):
         return False
@@ -90,9 +67,7 @@ if HAS_TWO_KERNEL_TRITON:
     @libentry()
     @libtuner(
         configs=[
-            # C550 compilation: these single-stage tiles use 20-40 KiB of
-            # shared memory for K=64/128/256. The original multi-stage
-            # configurations exceed the 64 KiB limit with ordinary loads.
+            # A single stage keeps these tiles within C550's 64 KiB shared-memory limit.
             triton.Config({"BV": bv}, num_warps=warps, num_stages=1)
             for bv in (16, 32, 64)
             for warps in (2, 4)

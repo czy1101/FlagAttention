@@ -1,10 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-#
-# Copyright (c) 2025 FlagGems. All rights reserved.
-# Adapted for the MetaX backend from FlagGems.
 
-# Fused gate cumsum, KKT construction, and triangular inversion.
+# Copyright (c) 2025 FlagGems. All rights reserved.
+# Chunkwise gate scan and triangular solve adapted from FlagGems.
 
 from __future__ import annotations
 
@@ -78,8 +76,7 @@ def _store_inverse_rows(base, rows, T, first_row, H: tl.constexpr, BT: tl.conste
 
 @triton.jit
 def _inverse_diagonal32(lower, PRECISION: tl.constexpr):
-    # Apply the two-by-two triangular block inverse formula at each level.
-    # Each pair's unit lower inverse has diagonal ones and one negated coefficient.
+    # Seed the recursion with exact inverses of the 2x2 diagonal blocks.
     ix = tl.arange(0, 32)
     row = ix[:, None]
     col = ix[None, :]
@@ -90,7 +87,7 @@ def _inverse_diagonal32(lower, PRECISION: tl.constexpr):
         siblings = row // (2 * half) == col // (2 * half)
         cross = siblings & ((row & half) != 0) & ((col & half) == 0)
         neg_l10 = tl.where(cross, -lower, 0.0)
-        # For each pair only the lower-left quadrant is updated: -S11 L10 S00.
+        # Merging diagonal inverses adds the lower-left block -S11 @ L10 @ S00.
         right = tl.dot(neg_l10, inverse, input_precision=PRECISION)
         inverse = inverse + tl.dot(inverse, right, input_precision=PRECISION)
     return inverse
@@ -102,7 +99,7 @@ def _solve_two_blocks32(lower, PRECISION: tl.constexpr):
     s11 = _inverse_diagonal32(_quadrant(lower, 64, 1, 1), PRECISION)
     p10 = -_quadrant(lower, 64, 1, 0)
     s10 = tl.dot(s11, tl.dot(p10, s00, input_precision=PRECISION), input_precision=PRECISION)
-    # Return the same 16x16 register tiles consumed by the existing store path.
+    # Both store paths expect 16x16 tiles in lower-triangular row order.
     return (
         _quadrant(s00, 32, 0, 0), _quadrant(s00, 32, 1, 0), _quadrant(s00, 32, 1, 1),
         _quadrant(s10, 32, 0, 0), _quadrant(s10, 32, 0, 1), _quadrant(s11, 32, 0, 0),
@@ -145,7 +142,6 @@ def chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril_kernel(
     USE_TMA: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
 ):
-    # Keep adjacent heads of one token chunk next to each other in the launch order.
     program = tl.program_id(0)
     i_t, i_h = program // H, program % H
     i_b = tl.program_id(1)
@@ -162,7 +158,6 @@ def chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    # ---------- cumsum ----------
     p_g_in = tl.make_block_ptr(
         g_in + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,)
     )
@@ -173,7 +168,7 @@ def chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril_kernel(
     b_g = tl.cumsum(b_g, axis=0)
     tl.store(p_g_out, b_g.to(p_g_out.dtype.element_ty), boundary_check=(0,))
 
-    # Form the gated strictly lower-triangular matrix for this chunk.
+    # Below the diagonal, L[i,j] = beta[i] * dot(k[i], k[j]) * exp(G[i] - G[j]) for prefix sums G.
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
     p_beta = tl.make_block_ptr(
@@ -198,6 +193,7 @@ def chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril_kernel(
     m_A_kkt = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t)
     b_A = tl.where(m_A_kkt, b_A, 0)
 
+    # Both solvers consume the FP32 Gram tile on chip.
     A_inv_base = A_inv + (bos * H + i_h) * BT
     if BT == 64:
         (
@@ -205,7 +201,6 @@ def chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril_kernel(
             b_Ai_41, b_Ai_42, b_Ai_43, b_Ai_44,
         ) = _solve_two_blocks32(b_A, DOT_PRECISION)
     else:
-        # Read the solve blocks directly from the FP32 KKT tile.
         o_i = tl.arange(0, 16)
         m_A = o_i[:, None] > o_i[None, :]
         m_I = o_i[:, None] == o_i[None, :]
@@ -284,7 +279,6 @@ def chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril_kernel(
         )
 
     if not USE_TMA:
-        # Write each complete row once, including the zeros above the diagonal.
         if BT == 16:
             row0 = b_Ai_11
         else:
@@ -365,8 +359,7 @@ def chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril(
     chunk_size: int = 64,
     output_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused kernel: cumsum(g) + KKT(L) + solve_tril(L -> inv). Returns (g_out, A_inv).
-    w_u stays a separate kernel (e.g. recompute_w_u_fwd) for HGMMA."""
+    """Return the FP32 gate prefix sums and the inverse of each unit lower-triangular tile."""
     B, T, Hg, K = k.shape
     H = beta.shape[-1]
     BT = chunk_size
@@ -376,11 +369,10 @@ def chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril(
     )
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
-    # Preserve cumulative log-decay precision across the staged kernels.
-    # Rounding a long/strong decay to FP16/BF16 corrupts exp(g_i - g_j).
+    # Rounding the prefix sums before subtraction loses precision in exp(g_i - g_j).
     g_out = torch.empty_like(g, dtype=torch.float32)
     use_tma = is_tma_supported and BT == 64
-    # The descriptor path writes only the lower subblocks.
+    # Descriptor stores leave the upper blocks unwritten, so they require zero-initialization.
     allocate_inverse = torch.zeros if use_tma else torch.empty
     A_inv = allocate_inverse((B, T, H, BT), device=g.device, dtype=output_dtype)
 

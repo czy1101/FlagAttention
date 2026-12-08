@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# Public API and input validation for MetaX gated delta rule.
+"""Normalize GDN inputs and dispatch prefill to the MetaX kernels."""
 
 from .layout import contiguous
 

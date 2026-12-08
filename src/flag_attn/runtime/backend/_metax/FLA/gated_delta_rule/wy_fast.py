@@ -1,29 +1,10 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0 AND MIT
-#
-# MetaX adaptations by FlagOS Contributors are licensed under Apache-2.0.
-# Portions derived from flash-linear-attention retain the MIT notice below.
-# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
-#
-# Permission is hereby granted, free of charge, to any person obtaining a copy
-# of this software and associated documentation files (the "Software"), to deal
-# in the Software without restriction, including without limitation the rights
-# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-# copies of the Software, and to permit persons to whom the Software is
-# furnished to do so, subject to the following conditions:
-#
-# The above copyright notice and this permission notice shall be included in
-# all copies or substantial portions of the Software.
-#
-# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-# THE SOFTWARE.
 
-# WY-factor recomputation for MetaX gated delta rule.
+# Derived from flash-linear-attention (MIT). See ../LICENSE.flash-linear-attention.
+# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
+
+"""Reconstruct chunkwise W and U from the triangular inverse and gated inputs."""
 
 import os
 
@@ -290,9 +271,7 @@ def recompute_w_u_fwd(
         )
         return w, u
 
-    # Varlen kernels get the sequence from chunk_indices; i_b is unused in the
-    # IS_VARLEN path, so H programs cover every chunk/head exactly once even
-    # when the packed storage has B > 1.
+    # Packed chunk indices already select the sequence, so the head grid has size H.
     NH = H if cu_seqlens is not None else B * H
     recompute_w_u_fwd_kernel[(NT, NH)](
         k=k,
