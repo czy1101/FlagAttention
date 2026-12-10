@@ -1,8 +1,8 @@
 """Official ACP vs the selected Forgetting Attention implementation. Full-call CUDA Event latency, never CUDA Graph.
 
 Run with pytest -m parallel_forgetting_attn. Latencies are in ms.
-The original reference adapters and input generation live in the single
-correctness test file. Operator marker: parallel_forgetting_attn.
+Shared reference adapters and input generation live in
+flag_attn.testing.forgetting_attention. Operator marker: parallel_forgetting_attn.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ except ModuleNotFoundError:  # Execution from the benchmark directory.
     from recording import benchmark_metric, record_benchmark_result
 
 from flag_attn.testing import backend as test_backend
-from test_forgetting_attention import (
+from flag_attn.testing.forgetting_attention import (
     DEFAULT_CASES, case_id, make_inputs,
     call_optimized, call_official, assert_bitwise,
 )
