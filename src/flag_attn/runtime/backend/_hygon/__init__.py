@@ -33,6 +33,10 @@ error = _Error()
 
 
 _OPERATOR_EXPORTS = {
+    "parallel_parallax": (".FLA.parallax.parallel", "parallel_parallax"),
+    "_wrap_parallax_stage_dispatch": (".FLA.parallax.short_prefill", "install"),
+    "parallax_decode": (".FLA.parallax.decode", "parallax_decode"),
+    "parallax_attn_with_kvcache": (".FLA.parallax.decode", "parallax_attn_with_kvcache"),
     "sage_attention": (".sageattention.attn_qk_int8_per_block", "forward"),
     "sage_attention_forward": (".sageattention.attn_qk_int8_per_block", "forward"),
     "SPARSE_BLOCK_SIZE": (".msa.index_topk", "SPARSE_BLOCK_SIZE"),

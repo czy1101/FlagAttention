@@ -28,3 +28,17 @@ source ~/.venv/flagos/bin/activate
 Note: the distro `python3-torch` package (CPU-only build) is intentionally
 not pulled in — FlagOS workloads need a GPU build, which PyTorch upstream
 distributes via PyPI (per-CUDA-version wheels), not as a `.deb` / `.rpm`.
+
+## Optional Hygon Parallax Prefill launcher
+
+On BW1000 with the matching PyTorch 2.13.0, HIP 7.2.x and Triton 3.7.0
+runtime, build the optional HIP launcher from the repository root.
+
+```bash
+build_dir="$PWD/build/hygon-parallax"
+python tools/build_hygon_parallax.py --dtk /opt/dtk --build-dir "$build_dir"
+export PYTHONPATH="$build_dir${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+Use the regular `flag_attn.parallel_parallax` entry point. The Hygon backend
+uses its Triton implementation when the optional launcher is unavailable.
