@@ -112,6 +112,13 @@ def parallel_parallax(*args, stage: Literal["prefill", "decode", "kvcache"] = "p
     raise ValueError(f"Unsupported Parallax stage: {stage!r}; expected 'prefill', 'decode' or 'kvcache'")
 
 
+def _wrap_parallax_stage_dispatch(dispatch):
+    return dispatch
+
+
+parallel_parallax = resolve_operator("_wrap_parallax_stage_dispatch", __name__)(parallel_parallax)
+
+
 __all__ = [
     "HAS_TLE",
     "ParallaxFunction",

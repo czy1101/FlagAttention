@@ -434,8 +434,8 @@ def test_parallel_parallax_forward_backward(
     torch.manual_seed(42)
     os.environ["TRITON_F32_DEFAULT"] = "ieee"
 
-    if test_backend.runtime.device.vendor_name == "ascend":
-        # Ascend validation covers inference forward for every existing case.
+    if test_backend.runtime.device.vendor_name in {"ascend", "hygon"}:
+        # These backends validate prefill inference with the forward reference.
         with torch.no_grad():
             inputs = _make_inputs(case, dtype)
             expected = _run_reference(case, inputs)
