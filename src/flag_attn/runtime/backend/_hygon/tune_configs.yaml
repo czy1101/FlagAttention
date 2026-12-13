@@ -121,3 +121,17 @@ _moba_gather_q:
   - META: {BLOCK_ROWS: 16, BYPASS_L1: true}
     num_warps: 8
     num_stages: 1
+
+# Curated launch settings for the Hygon forgetting-attention kernels.
+_forgetting_attention_fwd:
+  - META: {BLOCK_M: 64, BLOCK_N: 32}
+    num_warps: 4
+    num_stages: 1
+_forgetting_attention_decode:
+  - META: {BLOCK_N: 128}
+    num_warps: 4
+    num_stages: 1
+_forgetting_attention_search:
+  - META: {}
+    num_warps: 1
+    num_stages: 1
