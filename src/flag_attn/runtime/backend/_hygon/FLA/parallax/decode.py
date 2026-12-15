@@ -36,19 +36,13 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_attn.FLA.utils import is_cuda_graph_capturing
 from flag_attn.runtime.backend._hygon.device_info import get_sm_count
 """Read the curated Hygon decode launch from the backend tuning file."""
 from flag_attn.runtime import get_tuned_config
 
 # Make log2(e) available to JIT kernels as a compile-time constant.
 _LOG2E = tl.constexpr(1.4426950408889634)
-
-
-def _is_cuda_graph_capturing() -> bool:
-    try:
-        return bool(torch.cuda.is_current_stream_capturing())
-    except (AssertionError, RuntimeError):
-        return False
 
 
 @triton.jit
@@ -366,7 +360,7 @@ def _validate_inputs(
             raise ValueError(f"seqused_k must be int32 with shape ({B},)")
         if not seqused_k.is_cuda or seqused_k.device != q.device:
             raise ValueError("seqused_k must be on the same CUDA device as q")
-        if not _is_cuda_graph_capturing():
+        if not is_cuda_graph_capturing():
             lo = int(seqused_k.min().item())
             hi = int(seqused_k.max().item())
             if lo < 1 or hi > L:

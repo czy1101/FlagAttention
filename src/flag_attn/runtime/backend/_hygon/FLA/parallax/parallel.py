@@ -26,7 +26,6 @@
 from __future__ import annotations
 
 import copy
-from functools import lru_cache
 
 import torch
 import triton
@@ -35,8 +34,7 @@ import triton.language as tl
 from flag_attn.runtime import get_tuned_config
 from flag_attn.runtime.backend._hygon.FLA.index import prepare_chunk_indices
 from flag_attn.runtime.backend._hygon.device_info import (
-    get_device_id,
-    get_device_properties,
+    get_max_shared_memory,
     get_sm_count,
 )
 from flag_attn.runtime.backend._hygon.FLA.utils import input_guard
@@ -47,31 +45,11 @@ def exp2(x):
     return tl.math.exp2(x.to(tl.float32))
 
 
-@lru_cache(maxsize=1)
-def _get_max_shared_memory() -> int:
-    properties = get_device_properties()
-    if properties is not None:
-        shared_memory = (
-            getattr(properties, "max_shared_mem", None)
-            or getattr(properties, "shared_memory_per_block_optin", None)
-            or getattr(properties, "shared_memory_per_block", None)
-        )
-        if shared_memory is not None:
-            return shared_memory
-    try:
-        properties = triton.runtime.driver.active.utils.get_device_properties(get_device_id())
-        if hasattr(properties, "get"):
-            return properties.get("max_shared_mem") or 0
-    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
-        pass
-    return 0
-
-
 def _block_size(head_dim: int, device_index: int) -> int:
     # Dense and variable-length paths share BT so chunk_indices stay consistent.
     del device_index
     required_shared_memory = 232_448
-    if _get_max_shared_memory() >= required_shared_memory:
+    if get_max_shared_memory() >= required_shared_memory:
         return 64 if head_dim <= 128 else 32
     return 64
 
