@@ -223,8 +223,290 @@ def _attn_fwd(Q, K, V, Q_scale, K_scale, Out, mask, Lse,
         l_i = tl.log2(l_i) + m_i
         tl.store(lse_ptrs, l_i, mask = (offs_m < qo_len))
 
+
+@triton.jit
+def _sage_pack_v(V, P):
+    # Within 16 tokens, interleave four row groups to match the QK MMAC
+    # lane order. Adjacent PV tiles produce eight consecutive output values.
+    tile = tl.program_id(0)
+    r = tl.arange(0, 16)
+    d = tl.arange(0, 128)
+    idx = tile * 2048 + r[:, None] * 128 + d[None, :]
+    v = tl.load(V + idx)
+    y = tl.trans(v.reshape(4, 4, 4, 4, 2, 4), 2, 1, 5, 3, 4, 0).reshape(16, 128)
+    tl.store(P + idx, y)
+
+
+@triton.constexpr_function
+def _sage_gfx936_program(t):
+    """Emit one wave64 program for a 64-row by 128-channel output tile.
+
+    v0:127 are FP32 output accumulators, v128:159 hold int8 queries.
+    v160:207 double-buffer K/V for 16 tokens each. v208:223 hold scores,
+    v224:231 the per-row reference and denominator. v232:243 are scratch.
+    The program reads Q, K, packed V and K scales. Triton owns the stores.
+    """
+    lines = []
+    e = lines.append
+
+    def vr(n, w=4):
+        return f"v[{n}:{n+w-1}]"
+
+    def load(slot):
+        for z in range(2):
+            e(f"buffer_load_dwordx4 {vr(160+slot*24+z*4)}, $138, s[28:31], s21 offen offset:{64*z}")
+        for z in range(2, 6):
+            e(f"buffer_load_dwordx4 {vr(160+slot*24+z*4)}, $132, s[16:19], s20 offen offset:{(z-2)*1024}")
+
+    # Row-major Q and K, packed V. Resource base addresses are per head.
+    e("s_mov_b64 s[16:17], $130")
+    e("s_mov_b32 s18, 0x7ffffffe")
+    e("s_mov_b32 s19, 0x27000")
+    for j in range(4):
+        for i in range(2):
+            e(f"global_load_dwordx4 {vr(128+8*j+4*i)}, ${128+j//2}, off offset:{2048*(j%2)+i*64}")
+    e("s_mov_b64 s[28:29], $137")
+    e("s_mov_b32 s30, 0x7ffffffe")
+    e("s_mov_b32 s31, 0x27000")
+    e("s_mov_b32 s20, 0")
+    e("s_mov_b32 s21, 0")
+    e("s_mov_b32 s26, 0")
+    load(0)
+    for i in list(range(128)) + list(range(224, 232)):
+        e(f"v_mov_b32 v{i}, 0")
+    # The signed int8 dot lies in [-2^21, 2^21]. With this bias, the
+    # integer bits are an exact FP32 representation of 10485760 + dot.
+    # Fold the bias correction and softmax shift into the scale FMA.
+    for i in range(232, 236):
+        e(f"v_mov_b32 v{i}, 0x4b200000")
+    slow = []
+    e("s_mov_b32 s25, 0x3c003c00")
+    e("1:")
+    e("s_load_dword s27, $131, s26")
+    e("s_add_u32 s26, s26, 4")
+    # Four 16-token steps share one K scale. Clamp the final lookahead.
+    for step in range(4):
+        slot = step % 2
+        a = 160 + slot * 24
+        e("s_add_u32 s20, s20, 4096")
+        if step == 3:
+            e(f"s_min_u32 s20, s20, {t*256-4096}")
+        e("s_lshr_b32 s21, s20, 1")
+        load(1 - slot)
+        # Current K precedes four current V and six next-tile requests.
+        e("s_waitcnt vmcnt(10)")
+        for z in range(4):
+            for r in range(4):
+                dst = vr(208 + r * 4)
+                acc = dst if z else vr(232)
+                e(f"v_mmac_i32_16x16x32_i8 {dst}, {vr(128+8*r+2*z,2)}, {vr(a+2*z,2)}, {acc}")
+        if step == 0:
+            e("s_waitcnt lgkmcnt(0)")
+            e("v_mul_f32 v242, s27, $133")
+
+        def factors():
+            e("v_mov_b32 v243, v242")
+            for r in range(3):
+                e(f"v_fma_f32 v{236+2*r}, -v242, v232, -v{224+r}")
+                e(f"v_mov_b32 v{237+2*r}, v{236+2*r}")
+
+        if step == 0:
+            factors()
+        for i in range(208, 220, 2):
+            e(f"v_pk_fma_f32 {vr(i,2)}, v[242:243], {vr(i,2)}, {vr(236+((i-208)//4)*2,2)}")
+        e(f"v_fma_f32 v{a}, v242, v232, v227")
+        for i in range(220, 224):
+            e(f"v_fma_f32 v{i}, v242, v{i}, -v{a}")
+        # Recenter on the first tile and whenever a shifted log2 score
+        # exceeds 13. exp2(13) is representable in the FP16 PV operand.
+        for i in range(5):
+            p = 208 + i * 3
+            e(f"v_max3_f32 v{a+i}, v{p}, v{p+1}, v{p+2}")
+        e(f"v_max3_f32 v{a+5}, v{a}, v{a+1}, v{a+2}")
+        e(f"v_max3_f32 v{a+6}, v{a+3}, v{a+4}, v223")
+        e(f"v_max_f32 v{a+6}, v{a+5}, v{a+6}")
+        if step == 0:
+            e("s_cmp_eq_u32 s26, 4")
+            e("s_cbranch_scc1 5f")
+        e(f"v_cmp_lt_f32 vcc, 0x41500000, v{a+6}")
+        e(f"s_cbranch_vccnz {step+5}f")
+        e(f"{step+11}:")
+
+        # Collect the infrequent rescaling blocks outside the hot loop.
+        branch = len(lines)
+        e(f"{step+5}:")
+        for r in range(4):
+            p = 208 + r * 4
+            e(f"v_max3_f32 v236, v{p}, v{p+1}, v{p+2}")
+            e(f"v_max_f32 v236, v236, v{p+3}")
+            for i in range(3):
+                e(f"ds_bpermute_b32 v{232+i}, ${134+i}, v236")
+            e("s_waitcnt lgkmcnt(0)")
+            e("v_max3_f32 v236, v236, v232, v233")
+            e("v_max_f32 v236, v236, v234")
+            if step == 0:
+                e("s_cmp_eq_u32 s26, 4")
+                e("s_cbranch_scc1 4f")
+            e("v_max_f32 v236, 0, v236")
+            e("v_exp_f32 v240, -v236")
+            e("v_mov_b32 v241, v240")
+            e(f"v_mul_f32 v{228+r}, v240, v{228+r}")
+            for i in range(32 * r, 32 * r + 32, 2):
+                e(f"v_pk_mul_f32 {vr(i,2)}, {vr(i,2)}, v[240:241]")
+            if step == 0:
+                e("4:")
+            e(f"v_add_f32 v{224+r}, v{224+r}, v236")
+            for i in range(p, p + 4):
+                e(f"v_sub_f32 v{i}, v{i}, v236")
+        for i in range(232, 235):
+            e(f"v_mov_b32 v{i}, 0x4b200000")
+        factors()
+        e(f"s_branch {step+11}b")
+        slow.extend(lines[branch:])
+        del lines[branch:]
+
+        # The FP32 denominator and PV use the same packed FP16 weights.
+        for i in range(16):
+            e(f"v_exp_f32 v{208+i}, v{208+i}")
+        for i in range(8):
+            e(f"v_cvt_pkrtz_f16_f32 v{208+i}, v{208+2*i}, v{209+2*i}")
+        for h in range(2):
+            for r in range(4):
+                e(f"v_dot2_f32_f16 v{228+r}, v{208+2*r+h}, s25, v{228+r}")
+        e("s_waitcnt vmcnt(6)")
+        for z in range(8):
+            for r in range(4):
+                dst = vr(32 * r + 4 * z)
+                e(f"v_mmac_f32_16x16x16_f16 {dst}, {vr(208+2*r,2)}, {vr(a+8+2*z,2)}, {dst}")
+    e(f"s_cmp_lt_u32 s26, {t//16}")
+    e("s_cbranch_scc1 1b")
+    e("s_waitcnt vmcnt(0)")
+    for r in range(4):
+        for j in range(3):
+            e(f"ds_bpermute_b32 v{232+j}, ${134+j}, v{228+r}")
+        e("s_waitcnt lgkmcnt(0)")
+        for j in range(3):
+            e(f"v_add_f32 v{228+r}, v{228+r}, v{232+j}")
+        e(f"v_rcp_f32 v{228+r}, v{228+r}")
+    for r in range(4):
+        e(f"v_mov_b32 v236, v{228+r}")
+        e(f"v_mov_b32 v237, v{228+r}")
+        for i in range(32 * r, 32 * r + 32, 2):
+            e(f"v_pk_mul_f32 {vr(i,2)}, {vr(i,2)}, v[236:237]")
+    e("s_branch 21f")
+    lines.extend(slow)
+    e("21:")
+    return "\n".join(lines)
+
+
+@triton.constexpr_function
+def _sage_gfx936_constraints():
+    return ",".join(
+        [f"=&{{v{i}}}" for i in range(128)]
+        + ["v", "v", "s", "s", "v", "v", "v", "v", "v", "s", "v"]
+        + [f"~{{v{i}}}" for i in range(128, 244)]
+        + [f"~{{s{i}}}" for i in range(16, 32)]
+        + ["~{vcc}", "~{scc}", "~{memory}"]
+    )
+
+
+@triton.jit
+def _sage_gfx936_fwd(Q, K, P, QS, KS, O, T: tl.constexpr):
+    bh = tl.program_id(1)
+    lane = tl.arange(0, 64)
+    row = tl.program_id(0) * 64
+    q = Q + bh * T * 128 + (row + lane % 16) * 128 + lane // 16 * 16
+    qs = tl.load(QS + bh * (T // 128) + row // 128)
+    y = tl.inline_asm_elementwise(
+        _sage_gfx936_program(T),
+        constraints=_sage_gfx936_constraints(),
+        args=[
+            q.to(tl.int64),
+            (q + 4096).to(tl.int64),
+            (P + bh * T * 128).to(tl.int64),
+            (KS + bh * (T // 64)).to(tl.int64),
+            lane * 16,
+            qs,
+            (lane ^ 16) * 4,
+            (lane ^ 32) * 4,
+            (lane ^ 48) * 4,
+            (K + bh * T * 128).to(tl.int64),
+            lane % 16 * 128 + lane // 16 * 16,
+        ],
+        dtype=(tl.float32,) * 128,
+        is_pure=False,
+        pack=1,
+    )
+    for z in tl.static_range(16):
+        a = tl.join(
+            tl.join(tl.join(y[8 * z], y[8 * z + 4]), tl.join(y[8 * z + 2], y[8 * z + 6])),
+            tl.join(tl.join(y[8 * z + 1], y[8 * z + 5]), tl.join(y[8 * z + 3], y[8 * z + 7])),
+        ).reshape(64, 8)
+        ptr = O + bh * T * 128 + (row + lane % 16 + (z // 4) * 16) * 128 + (lane // 16) * 8 + (z % 4) * 32
+        u = a.to(tl.uint32, bitcast=True)
+        # Round finite FP32 values to the nearest BF16, ties to even.
+        val = (u + 0x7FFF + ((u >> 16) & 1)) >> 16
+        tl.store(ptr.to(tl.pointer_type(tl.uint16))[:, None] + tl.arange(0, 8)[None, :], val.to(tl.uint16))
+
+
+# Compiled launchers only. No tensors, output data, or streams are retained.
+_gfx936_launchers = {}
+
+
+def _gfx936_dense(q, k, v, q_scale, k_scale):
+    shape = q.shape
+    if len(shape) != 4 or k.shape != shape or v.shape != shape:
+        return None
+    b, h, t, d = shape
+    if d != 128 or not b or not h or t < 512 or t % 128 or q.numel() >= (1 << 30):
+        return None
+    if q_scale.shape != (b, h, t // 128) or k_scale.shape != (b, h, t // 64):
+        return None
+    if q.dtype != torch.int8 or k.dtype != torch.int8 or v.dtype != torch.float16:
+        return None
+    if q_scale.dtype != torch.float32 or k_scale.dtype != torch.float32:
+        return None
+    device = q.device
+    if not q.is_cuda or not (device == k.device == v.device == q_scale.device == k_scale.device):
+        return None
+    if device.index != torch.cuda.current_device():
+        return None
+    for tensor in (q, k, v, q_scale, k_scale):
+        if not tensor.is_contiguous() or tensor.storage_offset() != 0:
+            return None
+
+    key = (device.index, b * h, t)
+    launch = _gfx936_launchers.get(key)
+    if launch is None:
+        arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "")
+        if arch.split(":")[0] != "gfx936":
+            return None
+        pack_grid = (b * h * t // 16, 1, 1)
+        grid = (t // 64, b * h, 1)
+        packed = torch.empty_like(v)
+        pack_kernel = _sage_pack_v[pack_grid](v, packed, num_warps=4, num_stages=1)
+        out = torch.empty_like(v, dtype=torch.bfloat16)
+        kernel = _sage_gfx936_fwd[grid](q, k, packed, q_scale, k_scale, out, t, num_warps=1, num_stages=1)
+        if len(_gfx936_launchers) >= 32:
+            _gfx936_launchers.pop(next(iter(_gfx936_launchers)), None)
+        _gfx936_launchers[key] = (pack_kernel[pack_grid], kernel[grid])
+    else:
+        pack, compute = launch
+        packed = torch.empty_like(v)
+        pack(v, packed)
+        out = torch.empty_like(v, dtype=torch.bfloat16)
+        compute(q, k, packed, q_scale, k_scale, out, t)
+    return out, torch.empty(0, dtype=torch.float32, device="cpu")
+
+
 def forward(q, k, v, q_scale, k_scale, tensor_layout="HND", attn_mask=None,
             output_dtype=torch.float16, return_lse=False, maxnreg=None):
+    if (output_dtype == torch.bfloat16 and tensor_layout == "HND" and attn_mask is None
+            and not return_lse and maxnreg is None and torch.version.hip is not None):
+        result = _gfx936_dense(q, k, v, q_scale, k_scale)
+        if result is not None:
+            return result
+
     stage = 1
 
     o = torch.empty(q.shape, dtype=output_dtype, device=q.device)
