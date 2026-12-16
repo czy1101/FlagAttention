@@ -12,14 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hygon gfx936 entry points for Hy3 dynamic decode.
+"""Hygon gfx936 entry points for Hy3 paged split-K decode.
 
-The generic Hopper modules route to the gfx936 paged split-K workspace in
-``flag_attn.hpc_ops_attention.decode.hygon`` whenever they run on a Hygon
-device, so the concrete implementations are the generic dynamic-decode
-functions themselves.  Re-exporting them here registers the vendor
-specialization with the operator registry, which makes the upstream Hy3
-dynamic-decode tests and benchmarks run on Hygon instead of skipping.
+Static and dynamic modules select the shared gfx936 workspace at prepare
+time. Register each schedule separately for backend capability discovery.
 """
 
 from flag_attn.hpc_ops_attention.decode.dynamic.bf16_dynamic import (
@@ -32,7 +28,20 @@ from flag_attn.hpc_ops_attention.decode.dynamic.fp8_qpertoken_perhead_kvpertenso
     attention_decode_fp8 as attention_decode_fp8_kv_dynamic,
 )
 
+from flag_attn.hpc_ops_attention.decode.static.bf16_static import (
+    attention_decode_bf16_static,
+)
+from flag_attn.hpc_ops_attention.decode.static.fp8_qkpertoken_perhead_vperhead_static import (
+    attention_decode_fp8 as attention_decode_fp8_qk_static,
+)
+from flag_attn.hpc_ops_attention.decode.static.fp8_qpertoken_perhead_kvpertensor_static import (
+    attention_decode_fp8 as attention_decode_fp8_kv_static,
+)
+
 __all__ = [
+    "attention_decode_bf16_static",
+    "attention_decode_fp8_qk_static",
+    "attention_decode_fp8_kv_static",
     "attention_decode_bf16_dynamic",
     "attention_decode_fp8_qk_dynamic",
     "attention_decode_fp8_kv_dynamic",

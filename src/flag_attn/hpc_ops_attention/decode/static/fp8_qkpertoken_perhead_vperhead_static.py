@@ -12,15 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Self-contained Hopper attention-decode implementation."""
+"""FP8 static decode with Hopper kernels and gfx936 dispatch."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Literal
+
+import torch
+import triton
+import triton.language as tl
 from triton.language import core as tl_core
 from triton.language.core import builtin
-from typing import Literal
 from triton.tools.tensor_descriptor import TensorDescriptor
-
 
 from .. import (
     DecodeWorkload,
@@ -34,10 +38,12 @@ from .. import (
     gpu_types,
     tle,
 )
-from dataclasses import dataclass
-import torch
-import triton
-import triton.language as tl
+from ..hygon import (
+    HygonDecodeWorkspace,
+    attention_decode_hygon,
+    is_hygon_decode_device,
+    prepare_hygon_decode,
+)
 
 
 @dataclass
@@ -4593,6 +4599,8 @@ select_decode_policy = _fp8_entry__select_fp8_decode_policy
 
 
 def prepare_decode_workspace(inputs):
+    if is_hygon_decode_device(inputs.q.device):
+        return prepare_hygon_decode(inputs, 0)
     if not USE_TLE:
         if inputs.mtp == 1:
             return prepare_pure_triton_mtp1_workspace(inputs, QUANT_TYPE)
@@ -4601,6 +4609,8 @@ def prepare_decode_workspace(inputs):
 
 
 def attention_decode_fp8(inputs, workspace):
+    if isinstance(workspace, HygonDecodeWorkspace):
+        return attention_decode_hygon(inputs, workspace)
     if isinstance(workspace, PureTritonMTP1Workspace):
         return attention_decode_pure_triton_mtp1(inputs, workspace)
     if isinstance(workspace, PureTritonMTPWorkspace):
@@ -4609,6 +4619,9 @@ def attention_decode_fp8(inputs, workspace):
 
 
 def workspace_is_reset(workspace):
+    if isinstance(workspace, HygonDecodeWorkspace):
+        # No persistent completion counters are used by the gfx936 kernels.
+        return True
     if isinstance(workspace, PureTritonMTP1Workspace):
         return True
     return _fp8_entry__fp8_workspace_is_reset(workspace)

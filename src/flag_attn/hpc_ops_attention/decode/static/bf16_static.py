@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Final Hopper BF16 static attention-decode implementation.
+"""BF16 static decode with Hopper kernels and gfx936 dispatch.
 
 The public cache stays logically ``[block, token, head, dim]``. Descriptor
 coordinates are reordered to ``[block, head, token, dim]`` so the two leading
@@ -28,12 +28,12 @@ fixed for their selected panels.
 from __future__ import annotations
 
 from dataclasses import dataclass
+
 import torch
-from triton.tools.tensor_descriptor import TensorDescriptor
-
-
 import triton
 import triton.language as tl
+from triton.tools.tensor_descriptor import TensorDescriptor
+
 from .. import (
     DecodeWorkload,
     PureTritonMTPWorkspace,
@@ -44,6 +44,12 @@ from .. import (
     prepare_pure_triton_mtp_workspace,
     prepare_pure_triton_mtp1_workspace,
     tle,
+)
+from ..hygon import (
+    HygonDecodeWorkspace,
+    attention_decode_hygon,
+    is_hygon_decode_device,
+    prepare_hygon_decode,
 )
 
 _base__TILE_N = tl.constexpr(64)
@@ -1689,6 +1695,8 @@ StaticBF16Inputs = _bf16_entry__StaticBF16Inputs
 StaticBF16Policy = _bf16_entry__StaticBF16Policy
 StaticBF16Workspace = _bf16_entry__StaticBF16Workspace
 def prepare_static_bf16_workspace(inputs):
+    if is_hygon_decode_device(inputs.q.device):
+        return prepare_hygon_decode(inputs, -1)
     if not USE_TLE:
         if inputs.mtp == 1:
             return prepare_pure_triton_mtp1_workspace(inputs, "bf16")
@@ -1697,6 +1705,8 @@ def prepare_static_bf16_workspace(inputs):
 
 
 def attention_decode_bf16_static(inputs, workspace):
+    if isinstance(workspace, HygonDecodeWorkspace):
+        return attention_decode_hygon(inputs, workspace)
     if isinstance(workspace, PureTritonMTP1Workspace):
         return attention_decode_pure_triton_mtp1(inputs, workspace)
     if isinstance(workspace, PureTritonMTPWorkspace):

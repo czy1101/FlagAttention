@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Paged dynamic split-K decode for Hygon gfx936."""
+"""Paged split-K decode for Hygon gfx936."""
 
 from dataclasses import dataclass
 
@@ -27,14 +27,14 @@ from ..prefill.attention_blocksparse_prefill_fp8 import (
 )
 
 
-@triton.jit(do_not_specialize=["batch_size", "chunk_pages", "max_splits"])
+@triton.jit(do_not_specialize=["batch_size", "chunk_pages", "max_splits", "PAGE_SB"])
 def _splitk(
     Q, K, V, PAGES, LENGTHS, QS, KS, VS, PARTIAL, LSE, OUT,
     batch_size, chunk_pages, max_splits,
     Q_ST: tl.constexpr, Q_SH: tl.constexpr, Q_SD: tl.constexpr,
     K_SP: tl.constexpr, K_ST: tl.constexpr, K_SH: tl.constexpr, K_SD: tl.constexpr,
     V_SP: tl.constexpr, V_ST: tl.constexpr, V_SH: tl.constexpr, V_SD: tl.constexpr,
-    PAGE_SB: tl.constexpr, PAGE_SN: tl.constexpr,
+    PAGE_SB, PAGE_SN: tl.constexpr,
     QS_ST: tl.constexpr, QS_SH: tl.constexpr,
     KS_SP: tl.constexpr, KS_ST: tl.constexpr, KS_SH: tl.constexpr, KS_SD: tl.constexpr,
     VS_SH: tl.constexpr,
@@ -183,6 +183,7 @@ class HygonDecodeWorkspace:
     chunk_pages: int
     max_splits: int
     workers: int
+    split_warps: int
     partial: torch.Tensor
     lse: torch.Tensor
     out: torch.Tensor
@@ -231,17 +232,25 @@ def prepare_hygon_decode(inputs, quant: int) -> HygonDecodeWorkspace:
     units = torch.cuda.get_device_properties(q.device).multi_processor_count
     tokens = sum(lengths)
     uneven = batch * max(lengths) > 2 * tokens
-    min_chunk_pages = 4 if uneven else 8
-    target_pages = max(1, triton.cdiv(tokens * k.shape[2], 2 * units * 64))
+    # FP8 software conversion needs more independent work to hide latency.
+    # Keep short, uniform requests on the direct path. For mixed batches,
+    # smaller chunks keep a few very long sequences from tailing the grid.
+    min_chunk_pages = 4 if uneven and tokens * k.shape[2] <= 4 * units * 64 else 8
+    waves = 8 if quant >= 0 or uneven else 2
+    target_pages = max(1, triton.cdiv(tokens * k.shape[2], waves * units * 64))
     chunk_pages = max(min_chunk_pages, triton.next_power_of_2(target_pages))
     max_splits = max(1, triton.cdiv(inputs.block_ids.shape[1], chunk_pages))
-    workers = min(2 * units, batch * max_splits * k.shape[2])
+    # Size the grid for live chunks, but retain page-table capacity for
+    # replay. The grid-stride loop also handles subsequent length changes.
+    jobs = sum(max(1, triton.cdiv(n, chunk_pages * 64)) for n in lengths) * k.shape[2]
+    workers = min(8 * units, jobs)
+    split_warps = 8 if quant >= 0 and max_splits > 1 and jobs <= units else 4
     out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
     # Direct-only launches never touch the partial buffers.
     rows = mtp * q.shape[1]
     lse = torch.empty((batch, max_splits, rows) if max_splits > 1 else (0,), dtype=torch.float32, device=q.device)
     partial = torch.empty((*lse.shape, 128) if max_splits > 1 else (0,), dtype=torch.float32, device=q.device)
-    return HygonDecodeWorkspace(mtp, quant, chunk_pages, max_splits, workers, partial, lse, out)
+    return HygonDecodeWorkspace(mtp, quant, chunk_pages, max_splits, workers, split_warps, partial, lse, out)
 
 
 def attention_decode_hygon(inputs, workspace: HygonDecodeWorkspace):
@@ -268,12 +277,13 @@ def attention_decode_hygon(inputs, workspace: HygonDecodeWorkspace):
         *inputs.block_ids.stride(), *(qs.stride() if quant >= 0 else (0, 0)),
         *ks_strides, vs.stride(0) if quant == 0 and hkv > 1 else 0,
         hq, hkv, head_group, head_tile, mtp,
-        max(16, triton.next_power_of_2(mtp * head_tile)), triton.next_power_of_2(inputs.batch), quant, direct,
-        num_warps=4,
+        max(16, triton.next_power_of_2(mtp * head_tile)), max(64, triton.next_power_of_2(inputs.batch)), quant, direct,
+        num_warps=workspace.split_warps,
     )
     if not direct:
         _combine[(inputs.batch, mtp * hq)](
             workspace.partial, workspace.lse, inputs.kv_lens, workspace.out,
-            workspace.chunk_pages, workspace.max_splits, mtp * hq, 16, num_warps=4,
+            workspace.chunk_pages, workspace.max_splits, mtp * hq, min(64, triton.next_power_of_2(workspace.max_splits)),
+            num_warps=1,
         )
     return workspace.out
