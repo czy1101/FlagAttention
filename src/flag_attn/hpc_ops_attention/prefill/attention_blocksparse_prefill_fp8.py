@@ -311,7 +311,7 @@ def _bsa_fp8_prefill_kernel(
     HEAD_DIM: tl.constexpr,
 ):
     """One program computes one [BLOCK_M, HEAD_DIM] output tile."""
-    tl.static_assert(BLOCK_M == (64 if GFX936 else 128))
+    tl.static_assert((BLOCK_M == 32 or BLOCK_M == 64) if GFX936 else BLOCK_M == 128)
     tl.static_assert(BLOCK_N == 128)
     tl.static_assert(BLOCK_N % PAGE_SIZE == 0)
     q_tile = tl.program_id(0)
@@ -370,7 +370,7 @@ def _bsa_fp8_prefill_kernel(
     for kv_tile in tl.range(0, loop_end, 1, num_stages=2):
         tile_active = True if GFX936 else program_valid & (kv_tile < num_causal_kv_tiles)
         if HAS_BLOCK_MASK:
-            # Both 64-row programs use the same 128-row block-mask entry.
+            # All subtiles of a 128-row block use the same 128-row block-mask entry.
             mask_in_range = kv_tile < num_mask_kv_tiles
             mask_offset = (
                 batch * stride_mask_batch
@@ -722,10 +722,17 @@ def attention_with_kvcache_blocksparse_prefill_fp8_triton(
     if torch.version.hip is not None:
         device_properties = torch.cuda.get_device_properties(q.device)
         use_gfx936 = getattr(device_properties, "gcnArchName", "").split(":", 1)[0] == "gfx936"
-    block_m = 64 if use_gfx936 else _BLOCK_M
+    # Use fewer query rows for masked gfx936 tiles while keeping the 128-token KV tile.
+    block_m = (32 if has_mask else 64) if use_gfx936 else _BLOCK_M
+    kernel = _bsa_fp8_prefill_kernel
+    launch = {}
+    if use_gfx936 and not os.environ.get("HPC_BSA_TRITON_FORCE_CONFIG"):
+        # Use measured gfx936 settings to avoid cold-start autotuning.
+        kernel = kernel.fn
+        launch = {"num_warps": 4 if has_mask else 8, "num_stages": 2}
     grid = (triton.cdiv(max_seqlens_q, block_m), num_head_q, num_batch)
     with torch.cuda.device(q.device):
-        _bsa_fp8_prefill_kernel[grid](
+        kernel[grid](
             q,
             kcache,
             vcache,
@@ -762,6 +769,7 @@ def attention_with_kvcache_blocksparse_prefill_fp8_triton(
             BLOCK_M=block_m,
             BLOCK_N=_BLOCK_N,
             HEAD_DIM=_HEAD_DIM,
+            **launch,
         )
     return output
 
