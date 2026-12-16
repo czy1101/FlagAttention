@@ -25,7 +25,6 @@ HEURISTICS_CONFIGS = {
             "fused_binary_start_min_m": 129,
             "fused_binary_start_max_query_tiles": 16,
         },
-        # Add CU-count overrides here after measuring on the target SKU.
         "by_sm_count": {},
     },
 }

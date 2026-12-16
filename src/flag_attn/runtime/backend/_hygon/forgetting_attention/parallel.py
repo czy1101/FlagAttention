@@ -2,10 +2,7 @@
 # Copyright (c) 2024 Zhixuan Lin
 # Copyright 2026 FlagOS Contributors
 #
-# Portions of this file are derived from FlagAttention and
-# forgetting-transformer:
-# - FlagAttention, commit ee91638dec6da8c00c4113d179f469e0ffcd5852
-# - forgetting-transformer, commit 883f260c636e87971339749b0d8310004794a5cc
+# Adapted from FlagAttention and forgetting-transformer.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -39,8 +36,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Hygon Triton implementation of Forgetting Attention."""
-
 import math
 from collections import defaultdict
 from typing import Literal, Optional, Union
@@ -59,28 +54,14 @@ class ForgettingAttention(torch.autograd.Function):
     events = defaultdict(lambda: {
         "fwd_start_event": torch.cuda.Event(enable_timing=True),
         "fwd_end_event": torch.cuda.Event(enable_timing=True),
-        "bwd_start_event": torch.cuda.Event(enable_timing=True),
-        "bwd_end_event": torch.cuda.Event(enable_timing=True),
-
         "fwd_find_index_start_event": torch.cuda.Event(enable_timing=True),
         "fwd_find_index_end_event": torch.cuda.Event(enable_timing=True),
-        "bwd_find_index_kv_start_event": torch.cuda.Event(enable_timing=True),
-        "bwd_find_index_kv_end_event": torch.cuda.Event(enable_timing=True),
-        "bwd_find_index_q_start_event": torch.cuda.Event(enable_timing=True),
-        "bwd_find_index_q_end_event": torch.cuda.Event(enable_timing=True),
     })
     info = defaultdict(lambda: {
         "fwd_time": 0.0,
         "fwd_count": 0,
-        "bwd_time": 0.0,
-        "bwd_count": 0,
-
         "fwd_find_index_time": 0.0,
         "fwd_find_index_count": 0,
-        "bwd_find_index_kv_time": 0.0,
-        "bwd_find_index_kv_count": 0,
-        "bwd_find_index_q_time": 0.0,
-        "bwd_find_index_q_count": 0,
     })
 
     @staticmethod
@@ -88,12 +69,10 @@ class ForgettingAttention(torch.autograd.Function):
         if record_attention_time:
             ForgettingAttention.events[record_time_key]["fwd_start_event"].record()
 
-
         assert causal, "Only causal attention is supported"
         Dq, Dk, Dv = q.shape[-1], k.shape[-1], v.shape[-1]
         assert Dq == Dk == Dv, "feature size of q, k, v should be equal"
         assert Dk in {16, 32, 60, 64, 100, 128}, "We only support head dims in {16, 32, 60, 64, 100, 128}"
-
 
         B, H, M, D = q.shape
         N = k.shape[2]
@@ -117,7 +96,6 @@ class ForgettingAttention(torch.autograd.Function):
 
                 logit_upper_bound = max_q_norm * max_k_norm * sm_scale
                 tolerance = -10
-                # Use the KV sequence length in the logarithmic bound.
                 adaptive_threshold = -(2 * logit_upper_bound + math.log(N)) + tolerance
 
             adaptive_threshold = torch.as_tensor(adaptive_threshold, dtype=torch.float, device=q.device)
@@ -161,8 +139,6 @@ class ForgettingAttention(torch.autograd.Function):
         larger_m = M > N
         assert (not larger_m), "The key/value tensors must be longer than the query tensor"
 
-
-        # Launch under the device context associated with the query tensor.
         device = torch.cuda.device_of(q)
 
         with torch.cuda.device(device):
@@ -177,7 +153,6 @@ class ForgettingAttention(torch.autograd.Function):
 
             divisible_m = M % BLOCK_M == 0
             divisible_n = N % BLOCK_N == 0
-
 
             # Fuse threshold search into the attention CTAs for short and
             # moderate queries, avoiding a separate launch and scratch tensor.
@@ -337,38 +312,10 @@ def _forgetting_attention_impl(
     sm_scale: Optional[float] = None,
     adaptive_threshold: Optional[Union[Literal["auto"], float, torch.Tensor]] = None,
 ):
-    """
-    A tiled Triton implementation of Forgetting Attention.
+    """Run causal attention with query heads grouped over KV heads.
 
-    Note:
-    - q, k, v should be in bfloat16/float16 and log_fgate should be in float32.
-    - We only support seqlen_q <= seqlen_k
-    - We only support causal attention
-    - Head dimension must be in one of {16, 32, 60, 64, 100, 128}
-
-    Arguments:
-        - q: (batch_size, seqlen_q, num_heads, head_dim) unless head_first=True.
-        - k: (batch_size, seqlen_k, num_heads, head_dim) unless head_first=True.
-        - v: (batch_size, seqlen_k, num_heads, head_dim) unless head_first=True.
-        - log_fgate: (batch_size, seqlen_k, num_heads) unless head_first=True.
-              This should be the **log** of the forget gates. This is typically the
-              output of torch.nn.functional.logsigmoid.
-        - head_first: if True, the order the num_heads and seqlen_* axis of the all
-              FloatTensor inputs and outputs should be (num_heads, seq_len_*) instead of
-              (seq_len_*, num_heads)
-        - seq_start: If not None, should be LongTensor with shape (batch_size,)
-              and range in [0, seq_len_k). For each batch index batch_id, no attention
-              will be allocated to tokens before the token index seq_start[batch_id].
-              This is useful for left-padded inputs.
-        - sm_scale: The scaling of attention scores before applying softmax. If
-              None, it defaults to (1.0 / math.sqrt(head_dim))
-        - adaptive_threshold: The threshold for adaptive computation pruning. This
-              should be either the string "auto", a float, or a Tensor that is
-              broadcastable to (batch_size, num_heads). If "auto", the threshold would
-              be computed automatically based on the L2 norms of queries and keys.
-
-    Returns:
-        out (torch.Tensor): (batch_size, seqlen_q, num_heads, head_dim) unless head_first=True.
+    With head_first=False, Q is [B, M, HQ, D], K/V are [B, N, H, D],
+    and log_fgate is [B, N, HQ].
     """
     if not head_first:
         q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
@@ -389,7 +336,6 @@ def _first_tuned_config(op_name):
 
 
 def get_fwd_config(B, H, M, N, D, causal):
-    """Use the curated Hygon launch from the backend tuning configuration."""
     del B, H, M, N, D
     assert causal
     config = _first_tuned_config("_forgetting_attention_fwd")
@@ -405,7 +351,6 @@ def get_fwd_config(B, H, M, N, D, causal):
 
 
 def get_search_config():
-    """Return search-kernel stages and warps from the Hygon tuning file."""
     config = _first_tuned_config("_forgetting_attention_search")
     if config is None:
         return 1, 1
@@ -413,7 +358,6 @@ def get_search_config():
 
 
 def get_decode_config(N):
-    """Choose the single-query launch from the Hygon tuning file."""
     config = _first_tuned_config("_forgetting_attention_decode")
     if config is None:
         block_n, num_stages, num_warps = 128, 1, 4
@@ -452,7 +396,6 @@ def _fwd_kernel(
     RETURN_LOG_NORMALIZER: tl.constexpr, SCALAR_THRESHOLD: tl.constexpr,
 ):
     input_dtype = Q.dtype.element_ty
-    # -- grid id --
     start_m = tl.program_id(0)
     off_h = tl.program_id(1)
     off_z = tl.program_id(2)
@@ -464,7 +407,6 @@ def _fwd_kernel(
     loge2: tl.constexpr = 0.6931471805599453
     qk_scale = sm_scale * log2e
 
-    # offset pointers for (batch, head)
     off_hk = off_h // num_groups
     Q += off_z * stride_qz + off_h * stride_qh
     K += off_z * stride_kz + off_hk * stride_kh
@@ -479,20 +421,16 @@ def _fwd_kernel(
     offs_n_base = tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_DMODEL)
 
-
-    # initialize pointers to value-like data
     q_ptrs = Q + (offs_m[:, None] * stride_qm + offs_k[None, :] * stride_qk) # (BLOCK_M, BLOCK_DMODEL)
     log_lambda_out_ptrs = LOG_LAMBDA + (P_SEQ + offs_m) * stride_log_lambda_n
     o_ptrs = O + (offs_m[:, None] * stride_om + offs_k[None, :] * stride_ok) # (BLOCK_M, BLOCK_DMODEL)
     if RETURN_LOG_NORMALIZER:
         l_ptrs = L + offs_m
 
-    # initialize pointer to m and l, fp32 for accumulators
     m_i = tl.full([BLOCK_M], value=-float("inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, BLOCK_DMODEL], dtype=tl.float32)
 
-    # load q
     if DIVISIBLE_M:
         if DIVISIBLE_D:
             q = tl.load(q_ptrs, cache_modifier=".ca")
@@ -566,15 +504,13 @@ def _fwd_kernel(
     lo = (lo // BLOCK_N) * BLOCK_N
     offs_n_init += lo
 
-    # loop over k, v and update accumulators
     k_ptrs = K + (offs_k[:, None] * stride_kk + offs_n_init[None, :] * stride_kn) # (BLOCK_DMODEL, BLOCK_N)
     v_ptrs = V + (offs_n_init[:, None] * stride_vn + offs_k[None, :] * stride_vk) # (BLOCK_N, BLOCK_DMODEL)
-    log_lambda_in_ptrs = LOG_LAMBDA + (offs_n_init * stride_log_lambda_n) # (BLOCK_N, BLOCK_DMODEL)
+    log_lambda_in_ptrs = LOG_LAMBDA + (offs_n_init * stride_log_lambda_n)
     for start_n in range(lo, hi, BLOCK_N):
         start_n = tl.multiple_of(start_n, BLOCK_N)
         offs_n = start_n + offs_n_base
 
-        # -- load k, v --
         if DIVISIBLE_N:
             if DIVISIBLE_D:
                 k = tl.load(k_ptrs, cache_modifier=".ca")
@@ -593,11 +529,9 @@ def _fwd_kernel(
                 v = tl.load(v_ptrs, mask=mask_n[:, None] & (offs_k[None, :] < D_HEAD), other=0.0, cache_modifier=".ca")
             log_lambda_in = tl.load(log_lambda_in_ptrs, mask=mask_n, cache_modifier=".ca")
 
-        # -- compute qk ---
         if BLOCK_M > 1:
             s = tl.dot(q, k, input_precision="ieee") * qk_scale
         else:
-            # (1, D), (D, T)
             s = tl.sum((q.T * k).to(tl.float32), axis=0, keep_dims=True) * qk_scale
         decay_bias = log_lambda_out[:, None] - log_lambda_in[None, :]
         s += decay_bias * log2e
@@ -610,15 +544,11 @@ def _fwd_kernel(
         if HAS_SEQ_START:
             s = tl.where(offs_n[None, :] >= seq_start, s, float("-inf"))
 
-
-        # -- compute scaling constant ---
         m_i_new = tl.maximum(m_i, tl.max(s, 1))
         alpha = tl.math.exp2((m_i - m_i_new))
         p = tl.math.exp2(s - m_i_new[:, None])
 
-        # Sum the unnormalized attention weights for the row normalization.
         p_sum = tl.sum(p, 1)
-
 
         # Rescale the previous accumulator before adding this block.
         acc *= alpha[:, None]
@@ -627,15 +557,13 @@ def _fwd_kernel(
         else:
             acc += tl.sum(p.T * v, axis=0, keep_dims=True)
 
-        # -- update m_i and l_i --
         l_i = l_i * alpha + p_sum
         m_i = m_i_new
-        # update pointers
+
         k_ptrs += BLOCK_N * stride_kn
         v_ptrs += BLOCK_N * stride_vn
         log_lambda_in_ptrs += BLOCK_N * stride_log_lambda_n
 
-    # write back l & o
     if IS_CAUSAL and (LARGER_M or HAS_SEQ_START):
         is_empty_line = (offs_m + P_SEQ) < seq_start
         acc = tl.where(is_empty_line[:, None], 0.0, acc * (1.0 / l_i[:, None]))
@@ -645,7 +573,6 @@ def _fwd_kernel(
         acc = acc * (1.0 / l_i[:, None])
         if RETURN_LOG_NORMALIZER:
             l = m_i * loge2 + tl.log(l_i) # log(normalizer)
-
 
     if RETURN_LOG_NORMALIZER:
         if DIVISIBLE_M:
@@ -677,7 +604,6 @@ def _find_start_index_kernel(
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
     DIVISIBLE_M: tl.constexpr, DIVISIBLE_N: tl.constexpr,
 ):
-    # -- grid id --
     off_h = tl.program_id(0)
     off_z = tl.program_id(1)
 
@@ -687,7 +613,6 @@ def _find_start_index_kernel(
 
     log_lambda_out_ptr = LOG_LAMBDA + P_SEQ * stride_log_lambda_n
     start_index_ptr = START_INDEX
-
 
 
     threshold = _load_threshold(THRESHOLD, off_z, off_h, stride_threshold_z, stride_threshold_h, SCALAR_THRESHOLD)
@@ -710,7 +635,6 @@ def _find_start_index_kernel(
                 offset_n = tl.minimum(N - 1, offset_n)
             log_lambda_in = tl.load(LOG_LAMBDA + offset_n * stride_log_lambda_n)
             decay = log_lambda_out - log_lambda_in
-
 
         tl.store(start_index_ptr, start_index.to(START_INDEX.dtype.element_ty))
         start_index_ptr += stride_start_index_mb
@@ -773,7 +697,6 @@ def parallel_forgetting_attn(
 ):
     _validate(q, k, v, log_fgate, head_first, sm_scale, adaptive_threshold)
     dimension = q.shape[-1]
-    # Scale by the logical head dimension, including non-power-of-two D.
     scale = 1.0 / math.sqrt(dimension) if sm_scale is None else sm_scale
 
     with torch.cuda.device(q.device):
