@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # Licensed under the Apache License, Version 2.0.
 
-"""Hopper TMA/WGMMA and shared-memory radix kernels for InfLLM-V2."""
+"""Hopper InfLLM-V2 forward paths with optional TMA/WGMMA and radix kernels."""
 
 from __future__ import annotations
 
@@ -10,8 +10,22 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
-import triton.experimental.tle.language as tle
-from triton.tools.tensor_descriptor import TensorDescriptor
+from flag_attn.infllmv2 import forward as generic
+from flag_attn.infllmv2.operator import InfLLMV2Config, _validate_packed_inputs
+from flag_attn.runtime import torch_device_fn
+
+try:
+    import triton.experimental.tle.language as tle
+    from triton.tools.tensor_descriptor import TensorDescriptor
+except (ImportError, AttributeError):
+    tle = None
+    TensorDescriptor = None
+
+# Standard Triton on SM90 can run the inference kernels without TLE.
+_HAS_TLE = all(hasattr(getattr(tle, "gpu", None), name) for name in (
+    "alloc", "local_ptr", "alloc_barriers", "barrier_wait", "barrier_arrive",
+    "copy", "wgmma", "wgmma_wait", "smem", "READY",
+))
 
 
 def _descriptor_allocator(size: int, align: int, stream: Optional[int]):
@@ -193,7 +207,7 @@ def stage1_tle_hopper(
         raise ValueError("the TLE Stage1 path currently supports BF16 only")
     if group != 16 or d not in (64, 128) or max_seqlen_q < 1024:
         raise ValueError("the TLE Stage1 path requires group=16, D in {64,128} and Q>=1024")
-    max_k1 = int(torch.max(cu_seqlens_k1[1:] - cu_seqlens_k1[:-1]).item())
+    max_k1 = max_sequence_length(cu_seqlens_k1)
     out = torch.zeros((hkv, total_q, max_k1), dtype=q.dtype, device=q.device)
     if max_k1 == 0:
         return out
@@ -340,7 +354,7 @@ def select_blocks_tle_radix(
     out = torch.full((hkv, total_q, topk), -1, dtype=torch.int32, device=block_score.device)
     if max_blocks == 0:
         return out
-    max_q = int(torch.max(cu_seqlens_q[1:] - cu_seqlens_q[:-1]).item())
+    max_q = max_sequence_length(cu_seqlens_q)
     block_k = max(32, triton.next_power_of_2(min(max_blocks, 1024)))
     _select_blocks_tle_radix_kernel[(max_q, hkv, cu_seqlens_q.numel() - 1)](
         block_score, out, cu_seqlens_q, cu_seqlens_k, total_q, max_blocks,
@@ -526,3 +540,1089 @@ def sparse_attention_tle_hopper(
             num_stages=1,
         )
     return out
+
+
+@triton.jit
+def _max_sequence_length_kernel(
+    input_ptr, result_ptr, size, cumulative: tl.constexpr, block_size: tl.constexpr
+):
+    largest = 0
+    for start in range(0, size, block_size):
+        idx = start + tl.arange(0, block_size)
+        x = tl.load(input_ptr + idx, idx < size, 0)
+        if cumulative:
+            x = tl.load(input_ptr + idx + 1, idx < size, 0) - x
+        largest = tl.maximum(largest, tl.max(x, 0))
+    tl.store(result_ptr, largest)
+
+
+def max_sequence_length(x: torch.Tensor, *, cumulative: bool = True) -> int:
+    """Read the longest sequence from lengths or cumulative offsets."""
+    with torch_device_fn.device(x.device):
+        maximum = torch.empty((), device=x.device, dtype=x.dtype)
+        _max_sequence_length_kernel[(1,)](
+            x.contiguous(), maximum, x.numel() - int(cumulative), cumulative, 256
+        )
+        return int(maximum.item())
+
+
+@triton.jit
+def _compressed_offsets_kernel(
+    cu_seqlens_ptr, offsets_ptr, size, window, stride, block_size: tl.constexpr
+):
+    carry = 0
+    tl.store(offsets_ptr, 0)
+    for start in range(0, size, block_size):
+        i = start + tl.arange(0, block_size)
+        n = tl.load(cu_seqlens_ptr + i + 1, i < size, 0) - tl.load(cu_seqlens_ptr + i, i < size, 0)
+        counts = tl.maximum(n - window + stride, 0) // stride
+        tl.store(offsets_ptr + i + 1, carry + tl.cumsum(counts, 0), i < size)
+        carry += tl.sum(counts, 0)
+
+
+def compressed_lengths(
+    cu_seqlens: torch.Tensor,
+    kernel_size: int,
+    stride: int,
+) -> torch.Tensor:
+    """Return packed cumulative lengths after sliding-window compression."""
+    generic._check_contiguous(cu_seqlens)
+    with torch_device_fn.device(cu_seqlens.device):
+        offsets = torch.empty_like(cu_seqlens)
+        _compressed_offsets_kernel[(1,)](
+            cu_seqlens, offsets, cu_seqlens.numel() - 1, kernel_size, stride, 256
+        )
+        return offsets
+
+
+def compress_k(
+    k: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    kernel_size: int,
+    stride: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Triton mean-pooling compression for packed ``[Tk, Hkv, D]`` keys."""
+    generic._check_contiguous(k, cu_seqlens_k)
+    if cu_seqlens_k.dtype != torch.int32:
+        raise TypeError("cu_seqlens_k must be int32")
+    cu_out = compressed_lengths(cu_seqlens_k, kernel_size, stride)
+    total_out = int(cu_out[-1].item())
+    out = torch.empty((total_out, k.shape[1], k.shape[2]), device=k.device, dtype=k.dtype)
+    if total_out == 0:
+        return out, cu_out
+    max_chunks = max_sequence_length(cu_out)
+    block_window = triton.next_power_of_2(kernel_size)
+    block_d = triton.next_power_of_2(k.shape[2])
+    generic._compress_k_kernel[(max_chunks, k.shape[1], cu_seqlens_k.numel() - 1)](
+        k,
+        out,
+        cu_seqlens_k,
+        cu_out,
+        hkv=k.shape[1],
+        d=k.shape[2],
+        kernel_size=kernel_size,
+        stride=stride,
+        block_window=block_window,
+        block_d=block_d,
+        num_warps=4,
+    )
+    return out, cu_out
+
+
+def _stage1_triton(
+    q: torch.Tensor,
+    k1: torch.Tensor,
+    k2: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k1: torch.Tensor,
+    cu_seqlens_k2: torch.Tensor,
+    max_seqlen_q: int,
+    k1_stride: int = 16,
+    k2_stride: int = 64,
+    softmax_scale: float | None = None,
+    causal: bool = True,
+    cu_seqlens_k: torch.Tensor | None = None,
+) -> torch.Tensor:
+    cu_seqlens_k = cu_seqlens_q if cu_seqlens_k is None else cu_seqlens_k
+    generic._check_contiguous(q, k1, k2, cu_seqlens_q, cu_seqlens_k1, cu_seqlens_k2, cu_seqlens_k)
+    total_q, hq, d = q.shape
+    hkv = k1.shape[1]
+    if hq % hkv:
+        raise ValueError("number of query heads must be divisible by KV heads")
+    group = hq // hkv
+    max_k1 = max_sequence_length(cu_seqlens_k1)
+    out = torch.zeros((hkv, total_q, max_k1), dtype=q.dtype, device=q.device)
+    if max_k1 == 0:
+        return out
+
+    def grid(meta):
+        return triton.cdiv(max_seqlen_q, meta["block_q"]), hkv, cu_seqlens_q.numel() - 1
+
+    kernel = generic._stage1_kernel
+    options = {}
+    if max_seqlen_q < 1024:
+        # Match the portable kernel's fixed short-query schedule.
+        kernel = kernel.fn
+        options = dict(block_q=1, block_n=128, num_warps=4, num_stages=2)
+    kernel[grid](
+        q, k1, k2, out, cu_seqlens_q, cu_seqlens_k1, cu_seqlens_k2, cu_seqlens_k,
+        hq=hq, hkv=hkv, group=group, d=d, total_q=total_q, max_k1=max_k1,
+        scale=softmax_scale if softmax_scale is not None else d**-0.5,
+        k1_stride=k1_stride, k2_stride=k2_stride, causal=causal,
+        tune_key=triton.next_power_of_2(max_seqlen_q),
+        block_g=max(16, triton.next_power_of_2(group)),
+        block_d=triton.next_power_of_2(d),
+        **options,
+    )
+    return out
+
+
+def stage1(
+    q, k1, k2, cu_seqlens_q, cu_seqlens_k1, cu_seqlens_k2, max_seqlen_q,
+    k1_stride=16, k2_stride=64, softmax_scale=None, causal=True, cu_seqlens_k=None,
+    *, _allow_tle=True,
+):
+    implementation = _stage1_triton
+    # H100 only amortizes the double-buffered TMA/WGMMA setup at long prefill.
+    if (
+        _allow_tle and max_seqlen_q >= 65536
+        and q.dtype == k1.dtype == k2.dtype == torch.bfloat16
+        and q.shape[1] == 16 * k1.shape[1] and q.shape[2] in (64, 128)
+        # Empty compressed K2 cannot be described by a CUDA TensorMap.
+        and k1.shape[0] > 0 and k2.shape[0] > 0 and _HAS_TLE
+    ):
+        implementation = stage1_tle_hopper
+    return implementation(
+        q, k1, k2, cu_seqlens_q, cu_seqlens_k1, cu_seqlens_k2, max_seqlen_q,
+        k1_stride, k2_stride, softmax_scale, causal, cu_seqlens_k,
+    )
+
+
+@triton.jit
+def _trim_topk_candidates_kernel(
+    scores_ptr, candidates_ptr, out_ptr, num_blocks, topk: tl.constexpr, padded_k: tl.constexpr,
+):
+    """Re-rank the ID-sorted candidates by score before restoring ascending ID order."""
+    row = tl.program_id(0).to(tl.int64)
+    rank = tl.arange(0, padded_k)
+    ids = tl.load(candidates_ptr + row * padded_k + rank)
+    valid = ids >= 0
+    scores = tl.load(scores_ptr + row * num_blocks + ids, valid, -float("inf")).to(tl.float32)
+    scores = tl.where(scores == scores, scores, -float("inf"))
+    # Match the portable selector's tie break: smaller block IDs win equal scores.
+    score_key = generic._topk_float_to_ordered_key(scores.to(tl.uint32, bitcast=True))
+    id_key = generic._topk_index_to_key(ids)
+    keys = (score_key.to(tl.uint64) << 16) | id_key.to(tl.uint64)
+    ranked = tl.sort(tl.where(valid, keys, tl.zeros_like(keys)), descending=True)
+    kept = tl.where(rank < topk, (ranked & 0xFFFF).to(tl.uint32), 0)
+    ordered = tl.sort(kept, descending=True)
+    selected = tl.where(ordered != 0, generic._topk_key_to_index(ordered), -1)
+    tl.store(out_ptr + row * topk + rank, selected, mask=rank < topk)
+
+
+def _select_blocks_streaming(block_score, cu_seqlens_q, topk, block_size, cu_seqlens_k):
+    """Use the portable power-of-two kernel and trim only non-power-of-two selections."""
+    cu_seqlens_k = cu_seqlens_q if cu_seqlens_k is None else cu_seqlens_k
+    generic._check_contiguous(block_score, cu_seqlens_q, cu_seqlens_k)
+    hkv, total_q, max_blocks = block_score.shape
+    if max_blocks > 4096:
+        raise ValueError("TopK currently supports at most 4096 KV blocks")
+    if not max_blocks or not total_q or not hkv:
+        return torch.full((hkv, total_q, topk), -1, dtype=torch.int32, device=block_score.device)
+
+    padded_k = triton.next_power_of_2(topk)
+    candidates = torch.full((hkv, total_q, padded_k), -1, dtype=torch.int32, device=block_score.device)
+    grid = (max_sequence_length(cu_seqlens_q), hkv, cu_seqlens_q.numel() - 1)
+    block_b = max(64, padded_k, triton.next_power_of_2(min(max_blocks, 1024)))
+    generic._select_blocks_streaming_kernel[grid](
+        block_score, candidates, cu_seqlens_q, cu_seqlens_k, total_q, max_blocks,
+        hkv=hkv, block_size=block_size, topk=padded_k, block_b=block_b,
+        num_warps=2 if block_b <= 64 else (4 if block_b <= 128 else 8), num_stages=2,
+    )
+    if padded_k == topk:
+        return candidates
+
+    out = torch.empty((hkv, total_q, topk), dtype=torch.int32, device=block_score.device)
+    _trim_topk_candidates_kernel[(hkv * total_q,)](
+        block_score, candidates, out, max_blocks, topk, padded_k,
+    )
+    return out
+
+
+def select_blocks(
+    block_score, cu_seqlens_q, topk, block_size=64, cu_seqlens_k=None,
+    *, _allow_tle=True,
+):
+    if topk <= 0 or topk > 2048:
+        raise ValueError("TopK must be in [1, 2048]")
+    implementation = _select_blocks_streaming
+    if (
+        _allow_tle and (topk & (topk - 1)) == 0 and block_score.shape[1] >= 1024
+        and 256 < block_score.shape[-1] <= 4096 and topk <= 64
+        and block_score.dtype == torch.bfloat16 and _HAS_TLE
+        and max_sequence_length(cu_seqlens_q) >= 1024
+    ):
+        implementation = select_blocks_tle_radix
+    return implementation(block_score, cu_seqlens_q, topk, block_size, cu_seqlens_k)
+
+
+def sparse_attention(
+    q, k, v, selected_blocks, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
+    block_size=64, softmax_scale=None, causal=True, *, _allow_tle=True,
+):
+    implementation = generic.sparse_attention
+    if (
+        _allow_tle and (not torch.is_grad_enabled() or not any(t.requires_grad for t in (q, k, v)))
+        and max_seqlen_q >= 1024 and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and q.shape[1] == 16 * k.shape[1] and q.shape[2] == 128 and block_size == 64
+        and _HAS_TLE
+    ):
+        implementation = sparse_attention_tle_hopper
+    return implementation(
+        q, k, v, selected_blocks, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
+        block_size, softmax_scale, causal,
+    )
+
+
+@triton.jit
+def _normalize_block_indices_kernel(
+    indices, selected, num_blocks, topk: tl.constexpr, tile: tl.constexpr,
+):
+    """Sort unique logical blocks ahead of padding for the causal rank bound."""
+    start = tl.program_id(0).to(tl.int64) * topk
+    rank = tl.arange(0, tile)
+    ids = tl.load(indices + start + rank, rank < topk, -1)
+    ids = tl.sort(tl.where((ids >= 0) & (ids < num_blocks), ids, num_blocks))
+    prev = tl.gather(ids, tl.maximum(rank - 1, 0), axis=0)
+    ids = tl.sort(tl.where((rank > 0) & (ids == prev), num_blocks, ids))
+    tl.store(selected + start + rank, tl.where(ids < num_blocks, ids, -1), rank < topk)
+
+
+@torch.no_grad()
+def _packed_sparse_forward(
+    q, k, v, topk_idx, cu_q, cu_k, max_q, max_k, softmax_scale, causal, return_softmax_lse,
+):
+    """Reuse Stage2 for packed input with the block-set semantics of the inference API."""
+    topk = topk_idx.shape[-1]
+    # Retain the strided, 64-bit inference path outside the Stage2 launch bounds.
+    if (
+        not 0 < topk <= 2048 or not k.is_contiguous() or not v.is_contiguous()
+        or not k.numel() or max(q.numel(), k.numel(), topk_idx.numel()) >= 2**31
+        or q.shape[1] // k.shape[1] > 64
+    ):
+        return None
+    selected = torch.empty_like(topk_idx)
+    _normalize_block_indices_kernel[(topk_idx.numel() // topk,)](
+        topk_idx, selected, triton.cdiv(max_k, 64), topk, triton.next_power_of_2(topk),
+    )
+    args = (q.contiguous(), k, v, selected, cu_q, cu_k, max_q, 64, softmax_scale, causal)
+    if not return_softmax_lse:
+        return sparse_attention(*args)
+    # Hopper Stage2 returns only O. Portable Stage2 also supplies per-token LSE.
+    out, lse = generic._sparse_attention_forward(*args, store_lse=True)
+    lse.masked_fill_(torch.isneginf(lse), float("inf"))
+    return out, lse.T.contiguous()
+
+
+@triton.jit
+def _apply_rotary_embedding(
+    input_ptr, cos_ptr, sin_ptr, base, pos, d, rotary_dim: tl.constexpr, interleaved: tl.constexpr
+):
+    x = tl.load(input_ptr + base + d)
+    if rotary_dim:
+        if interleaved:
+            pair = d ^ 1
+            second = d % 2 == 1
+            angle = d // 2
+        else:
+            second = d >= rotary_dim // 2
+            pair = tl.where(second, d - rotary_dim // 2, d + rotary_dim // 2)
+            angle = d % (rotary_dim // 2)
+        y = tl.load(input_ptr + base + pair, d < rotary_dim, 0.0).to(tl.float32)
+        idx = pos.to(tl.int64) * (rotary_dim // 2) + angle
+        c = tl.load(cos_ptr + idx, d < rotary_dim, 1.0).to(tl.float32)
+        s = tl.load(sin_ptr + idx, d < rotary_dim, 0.0).to(tl.float32)
+        x = (x.to(tl.float32) * c + tl.where(second, y, -y) * s).to(x.dtype)
+    return x
+
+
+@triton.jit
+def _append_kv_cache_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    rotated_q_ptr,
+    cos_ptr,
+    sin_ptr,
+    cache_seqlens_ptr,
+    cache_batch_idx_ptr,
+    block_table_ptr,
+    q_len: tl.constexpr,
+    append_len: tl.constexpr,
+    hq: tl.constexpr,
+    hkv: tl.constexpr,
+    head_dim: tl.constexpr,
+    capacity: tl.constexpr,
+    page_size: tl.constexpr,
+    num_cache_rows: tl.constexpr,
+    rotary_dim: tl.constexpr,
+    interleaved: tl.constexpr,
+    causal: tl.constexpr,
+    k_strides: tl.constexpr,
+    v_strides: tl.constexpr,
+):
+    i, b = tl.program_id(0), tl.program_id(1).to(tl.int64)
+    length = tl.load(cache_seqlens_ptr + b)
+    if length < 0 or length > capacity - append_len:
+        return
+    d = tl.arange(0, head_dim)
+    if rotary_dim:
+        if i < q_len * hq:
+            qi = (b * q_len * hq + i) * head_dim
+            pos = length + i // hq if causal else length
+            tl.store(
+                rotated_q_ptr + qi + d,
+                _apply_rotary_embedding(q_ptr, cos_ptr, sin_ptr, qi, pos, d, rotary_dim, interleaved),
+            )
+    if i < append_len * hkv:
+        pos = length + i // hkv
+        if page_size:
+            page = tl.load(
+                block_table_ptr + b.to(tl.int64) * (capacity // page_size) + pos // page_size
+            )
+            if page < 0 or page >= num_cache_rows:
+                return
+            row, slot = page, pos % page_size
+        else:
+            slot = pos
+            row = tl.load(cache_batch_idx_ptr + b) if cache_batch_idx_ptr is not None else b
+            if row < 0 or row >= num_cache_rows:
+                return
+        row = row.to(tl.int64)
+        slot = slot.to(tl.int64)
+        dk = row * k_strides[0] + slot * k_strides[1] + (i % hkv) * k_strides[2] + d * k_strides[3]
+        dv = row * v_strides[0] + slot * v_strides[1] + (i % hkv) * v_strides[2] + d * v_strides[3]
+        src = (b * append_len * hkv + i) * head_dim
+        tl.store(
+            k_cache_ptr + dk,
+            _apply_rotary_embedding(k_ptr, cos_ptr, sin_ptr, src, pos, d, rotary_dim, interleaved),
+        )
+        tl.store(v_cache_ptr + dv, tl.load(v_ptr + src + d))
+
+
+@triton.jit
+def _inference_attention_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    cu_q_ptr,
+    cu_k_ptr,
+    cache_seqlens_ptr,
+    cache_batch_idx_ptr,
+    leftpad_ptr,
+    block_table_ptr,
+    block_mask_ptr,
+    out_ptr,
+    lse_ptr,
+    scale,
+    max_q: tl.constexpr,
+    total_q: tl.constexpr,
+    hq: tl.constexpr,
+    hkv: tl.constexpr,
+    head_dim: tl.constexpr,
+    capacity: tl.constexpr,
+    page_size: tl.constexpr,
+    num_cache_rows: tl.constexpr,
+    append_len: tl.constexpr,
+    mask_words: tl.constexpr,
+    num_splits: tl.constexpr,
+    causal: tl.constexpr,
+    grouped: tl.constexpr,
+    block_m: tl.constexpr,
+    k_strides: tl.constexpr,
+    v_strides: tl.constexpr,
+):
+    b, split = tl.program_id(1), tl.program_id(2)
+    pid = tl.program_id(0)
+    if cu_q_ptr is not None:
+        qs = tl.load(cu_q_ptr + b)
+        nq = tl.load(cu_q_ptr + b + 1) - qs
+        ks = tl.load(cu_k_ptr + b).to(tl.int64)
+        nk = tl.load(cu_k_ptr + b + 1) - ks
+        left = 0
+    else:
+        qs, nq = b.to(tl.int64) * max_q, max_q
+        row = tl.load(cache_batch_idx_ptr + b) if cache_batch_idx_ptr is not None else b
+        nk = tl.load(cache_seqlens_ptr + b) + append_len if cache_seqlens_ptr is not None else capacity
+        left = tl.load(leftpad_ptr + b) if leftpad_ptr is not None else 0
+        if not page_size:
+            nk = tl.where((row >= 0) & (row < num_cache_rows), nk, 0)
+    nk = tl.minimum(nk, capacity)
+    m = tl.arange(0, block_m)
+    if grouped:
+        # A KV head may serve more query heads than fit in one tile.
+        head_tiles: tl.constexpr = (hq // hkv + block_m - 1) // block_m
+        qi = pid // (hkv * head_tiles)
+        hk = (pid // head_tiles) % hkv
+        head_offset = (pid % head_tiles) * block_m + m
+        h = hk * (hq // hkv) + head_offset
+        valid = head_offset < hq // hkv
+        if qi >= nq:
+            return
+        qrow = (qs + qi).to(tl.int64) * hq + h
+        causal_limit = nk - nq + qi
+    else:
+        h = pid % hq
+        hk = h // (hq // hkv)
+        qi = pid // hq * block_m + m
+        valid = qi < nq
+        qrow = (qs + qi).to(tl.int64) * hq + h
+        causal_limit = nk - nq + qi
+    d = tl.arange(0, head_dim)
+    q = tl.load(q_ptr + qrow[:, None] * head_dim + d[None, :], valid[:, None], 0.0)
+    mx = tl.full((block_m,), -float("inf"), tl.float32)
+    den = tl.zeros((block_m,), tl.float32)
+    acc = tl.zeros((block_m, head_dim), tl.float32)
+    count = tl.cdiv(nk, 64)
+    if causal and not grouped:
+        count = tl.minimum(count, tl.cdiv(tl.maximum(0, nk - nq + (pid // hq + 1) * block_m), 64))
+    if block_mask_ptr is not None:
+        if cu_q_ptr is not None:
+            mask_row = hk.to(tl.int64) * total_q + qs + qi
+        else:
+            mask_row = (b.to(tl.int64) * hkv + hk) * max_q + qi
+    # Partition logical blocks, so duplicate indices never contribute twice across splits.
+    for block in tl.range(split, count, num_splits):
+        if block_mask_ptr is not None:
+            word = tl.load(block_mask_ptr + mask_row * mask_words + block // 64).to(tl.uint64)
+            selected = ((word >> (block % 64).to(tl.uint64)) & 1) != 0
+        else:
+            selected = True
+        if selected:
+            j = block * 64 + tl.arange(0, 64)
+            good = (j >= left) & (j < nk) & (j >= 0)
+            if page_size:
+                page = tl.load(
+                    block_table_ptr + b.to(tl.int64) * (capacity // page_size) + j // page_size, good, 0
+                )
+                good = good & (page >= 0) & (page < num_cache_rows)
+                cache_row, loc = page.to(tl.int64), (j % page_size).to(tl.int64)
+            elif cu_q_ptr is not None:
+                cache_row, loc = 0, ks + j
+            else:
+                cache_row, loc = row.to(tl.int64), j.to(tl.int64)
+            kp = cache_row * k_strides[0] + loc * k_strides[1] + hk * k_strides[2]
+            vp = cache_row * v_strides[0] + loc * v_strides[1] + hk * v_strides[2]
+            k = tl.load(k_ptr + kp[:, None] + d[None, :] * k_strides[3], good[:, None], 0.0)
+            v = tl.load(v_ptr + vp[:, None] + d[None, :] * v_strides[3], good[:, None], 0.0)
+            s = tl.dot(q, tl.trans(k)) * scale
+            allowed = valid[:, None] & good[None, :]
+            if causal:
+                if grouped:
+                    allowed = allowed & (j[None, :] <= causal_limit)
+                else:
+                    allowed = allowed & (j[None, :] <= causal_limit[:, None])
+            s = tl.where(allowed, s, -float("inf"))
+            new = tl.maximum(mx, tl.max(s, 1))
+            safe = tl.where(new == -float("inf"), 0.0, new)
+            alpha = tl.exp(mx - safe)
+            p = tl.exp(s - safe[:, None])
+            den = den * alpha + tl.sum(p, 1)
+            acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
+            mx = new
+    index = split.to(tl.int64) * total_q * hq + qrow
+    tl.store(
+        out_ptr + index[:, None] * head_dim + d[None, :],
+        acc / tl.where(den > 0, den, 1.0)[:, None],
+        valid[:, None],
+    )
+    if lse_ptr is not None:
+        # Empty partials carry zero weight. Only the public LSE uses +inf.
+        empty = -float("inf") if num_splits > 1 else float("inf")
+        tl.store(lse_ptr + index, tl.where(den > 0, mx + tl.log(den), empty), valid)
+
+
+@triton.jit
+def _merge_attention_splits_kernel(
+    partial_ptr,
+    partial_lse_ptr,
+    out_ptr,
+    lse_ptr,
+    num_rows,
+    head_dim: tl.constexpr,
+    num_splits: tl.constexpr,
+    block_splits: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    s = tl.arange(0, block_splits)
+    d = tl.arange(0, head_dim)
+    idx = s * num_rows + row
+    l = tl.load(partial_lse_ptr + idx, s < num_splits, -float("inf"))
+    m = tl.max(l, 0)
+    w = tl.exp(l - tl.where(m == -float("inf"), 0.0, m))
+    z = tl.sum(w, 0)
+    v = tl.load(partial_ptr + idx[:, None] * head_dim + d[None, :], s[:, None] < num_splits, 0.0)
+    tl.store(out_ptr + row * head_dim + d, tl.sum(v * w[:, None], 0) / tl.where(z > 0, z, 1.0))
+    if lse_ptr is not None:
+        tl.store(lse_ptr + row, tl.where(z > 0, m + tl.log(z), float("inf")))
+
+
+@triton.jit
+def _validate_metadata_range_kernel(input_ptr, result_ptr, size, limit, block_size: tl.constexpr):
+    invalid = 0
+    for start in range(0, size, block_size):
+        idx = start + tl.arange(0, block_size)
+        x = tl.load(input_ptr + idx, idx < size, 0)
+        invalid = tl.maximum(invalid, tl.max(((x < 0) | (x > limit)).to(tl.int32), 0))
+    tl.store(result_ptr, invalid == 0)
+
+
+def _validate_metadata_range(x: torch.Tensor, limit: int, message: str) -> None:
+    """Check integer metadata bounds on the input device."""
+    valid = torch.empty((), device=x.device, dtype=torch.bool)
+    _validate_metadata_range_kernel[(1,)](x, valid, x.numel(), limit, 256)
+    torch._assert_async(valid, message)
+
+
+def _validate_inference_metadata(
+    x: torch.Tensor | None, shape: tuple[int, ...], device: torch.device
+) -> None:
+    if x is not None and (
+        x.shape != shape or x.dtype != torch.int32 or x.device != device or not x.is_contiguous()
+    ):
+        raise ValueError(f"expected contiguous int32 metadata {shape} on {device}")
+
+
+def _prepare_kv_cache(
+    q: torch.Tensor,
+    k: torch.Tensor | None,
+    v: torch.Tensor | None,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    rotary_cos: torch.Tensor | None,
+    rotary_sin: torch.Tensor | None,
+    cache_seqlens: torch.Tensor | None,
+    cache_batch_idx: torch.Tensor | None,
+    block_table: torch.Tensor | None,
+    capacity: int,
+    page_size: int,
+    rotary_interleaved: bool,
+    causal: bool,
+) -> tuple[torch.Tensor, int]:
+    """Validate optional updates and return the rotated queries and append length."""
+    batch, q_len, hq, d = q.shape
+    hkv = k_cache.shape[-2]
+    k_strides, v_strides = k_cache.stride(), v_cache.stride()
+    append_len = 0
+    if k is not None:
+        if (
+            cache_seqlens is None
+            or k.ndim != 4
+            or k.shape != v.shape
+            or k.shape != (batch, k.shape[1], hkv, d)
+        ):
+            raise ValueError("append requires cache_seqlens and [B,A,Hkv,D] new K/V")
+        append_len = k.shape[1]
+        if not 0 < append_len <= capacity:
+            raise ValueError("invalid append length")
+    if rotary_cos is not None:
+        if (
+            not append_len
+            or rotary_cos.ndim != 2
+            or rotary_cos.shape != rotary_sin.shape
+            or rotary_cos.shape[0] < capacity
+            or not 0 < 2 * rotary_cos.shape[1] <= d
+            or rotary_cos.shape[1] % 8
+        ):
+            raise ValueError("rotary append needs matching [capacity, rotary_dim/2] tables")
+    if cache_seqlens is not None:
+        required = max(q_len, append_len) if rotary_cos is not None and causal else append_len
+        _validate_metadata_range(cache_seqlens, capacity - required, "invalid cache length")
+    if cache_batch_idx is not None:
+        _validate_metadata_range(cache_batch_idx, k_cache.shape[0] - 1, "invalid cache row")
+    if append_len:
+        rotary_dim = 0 if rotary_cos is None else rotary_cos.shape[1] * 2
+        rotated_q = torch.empty_like(q) if rotary_dim else q
+        _append_kv_cache_kernel[(max(q_len * hq if rotary_dim else 0, append_len * hkv), batch)](
+            q,
+            k.contiguous(),
+            v.contiguous(),
+            k_cache,
+            v_cache,
+            rotated_q,
+            rotary_cos.contiguous() if rotary_dim else None,
+            rotary_sin.contiguous() if rotary_dim else None,
+            cache_seqlens,
+            cache_batch_idx,
+            block_table,
+            q_len,
+            append_len,
+            hq,
+            hkv,
+            d,
+            capacity,
+            page_size,
+            k_cache.shape[0],
+            rotary_dim,
+            rotary_interleaved,
+            causal,
+            k_strides,
+            v_strides,
+        )
+        q = rotated_q
+    return q, append_len
+
+
+def inference_attention_forward(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    *,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    max_seqlen_q: int | None = None,
+    max_seqlen_k: int | None = None,
+    k: torch.Tensor | None = None,
+    v: torch.Tensor | None = None,
+    rotary_cos: torch.Tensor | None = None,
+    rotary_sin: torch.Tensor | None = None,
+    cache_seqlens: torch.Tensor | int | None = None,
+    cache_batch_idx: torch.Tensor | None = None,
+    cache_leftpad: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    rotary_interleaved: bool = True,
+    num_splits: int = 1,
+    return_softmax_lse: bool = False,
+    topk_idx: torch.Tensor | None = None,
+    return_attn_probs: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Run packed or cached attention and optionally return per-head log-sum-exp."""
+    return_softmax_lse = return_softmax_lse or return_attn_probs
+    packed = cu_seqlens_q is not None
+    if q.ndim != (3 if packed else 4) or k_cache.ndim != (3 if packed and block_table is None else 4):
+        raise ValueError("incorrect query or cache rank")
+    if not q.is_cuda or q.dtype not in (torch.bfloat16, torch.float16):
+        raise NotImplementedError("CUDA BF16/FP16 inference only")
+    hq, d = q.shape[-2:]
+    hkv = k_cache.shape[-2]
+    if d not in (64, 128) or min(hq, hkv) < 1 or hq % hkv:
+        raise NotImplementedError("requires D64/D128 and query heads divisible by KV heads")
+    if k_cache.shape != v_cache.shape or k_cache.shape[-1] != d:
+        raise ValueError("K/V layout mismatch")
+    if (k is None) != (v is None) or (rotary_cos is None) != (rotary_sin is None):
+        raise ValueError("provide both K/V and both rotary tables for each optional pair")
+    if any(
+        x is not None and (x.dtype != q.dtype or x.device != q.device)
+        for x in (k_cache, v_cache, k, v, rotary_cos, rotary_sin)
+    ):
+        raise ValueError("data tensors must match query device and dtype")
+    # Packed KV has no physical batch dimension.
+    k_strides = (0,) * (4 - k_cache.ndim) + k_cache.stride()
+    v_strides = (0,) * (4 - v_cache.ndim) + v_cache.stride()
+    if packed:
+        batch, q_len, total_q = cu_seqlens_q.numel() - 1, max_seqlen_q, q.shape[0]
+        if cu_seqlens_k is None or max_seqlen_k <= 0:
+            raise ValueError("missing KV lengths")
+        _validate_inference_metadata(cu_seqlens_q, (batch + 1,), q.device)
+        _validate_inference_metadata(cu_seqlens_k, (batch + 1,), q.device)
+    else:
+        batch, q_len = q.shape[:2]
+        total_q = batch * q_len
+    if min(batch, q_len, total_q) < 1:
+        raise ValueError("empty batch or queries")
+    page_size = 0
+    if block_table is not None:
+        if cache_batch_idx is not None or cache_leftpad is not None:
+            raise ValueError("paged KV excludes cache_batch_idx and cache_leftpad")
+        page_size = k_cache.shape[1]
+        if block_table.ndim != 2 or page_size == 0 or page_size % 256:
+            raise ValueError("expected a 2D page table and page size divisible by 256")
+        _validate_inference_metadata(block_table, (batch, block_table.shape[1]), q.device)
+        capacity = page_size * block_table.shape[1]
+        if packed and max_seqlen_k > capacity:
+            raise ValueError("max_seqlen_k exceeds page capacity")
+    else:
+        capacity = max_seqlen_k if packed else k_cache.shape[1]
+        if not packed and cache_batch_idx is None and k_cache.shape[0] != batch:
+            raise ValueError("batch mismatch")
+    if isinstance(cache_seqlens, int):
+        cache_seqlens = torch.full((batch,), cache_seqlens, dtype=torch.int32, device=q.device)
+    for x in (cache_seqlens, cache_batch_idx, cache_leftpad):
+        _validate_inference_metadata(x, (batch,), q.device)
+    block_mask = None
+    topk = 0
+    if topk_idx is not None:
+        topk = topk_idx.shape[-1]
+        _validate_inference_metadata(
+            topk_idx, (hkv, total_q, topk) if packed else (batch, hkv, q_len, topk), q.device
+        )
+        if packed and not page_size and num_splits == 1:
+            result = _packed_sparse_forward(
+                q, k_cache, v_cache, topk_idx, cu_seqlens_q, cu_seqlens_k,
+                max_seqlen_q, max_seqlen_k, softmax_scale, causal, return_softmax_lse,
+            )
+            if result is not None:
+                return result
+        # None means dense attention. An explicit zero-width selection masks every block.
+        block_mask = convert_block_mask(topk_idx, max(1, triton.cdiv(capacity, 64)), mode="topk")
+    if not 0 <= num_splits <= 128:
+        raise ValueError("num_splits must be in [0,128]")
+    if num_splits == 0:
+        tiles = topk if block_mask is not None else triton.cdiv(capacity, 64)
+        num_sms = torch_device_fn.get_device_properties(q.device).multi_processor_count
+        num_splits = max(1, min(16, tiles // 8, num_sms // (batch * hkv * q_len)))
+    if packed:
+        q, append_len = q.contiguous(), 0
+    else:
+        q, append_len = _prepare_kv_cache(
+            q.contiguous(),
+            k,
+            v,
+            k_cache,
+            v_cache,
+            rotary_cos,
+            rotary_sin,
+            cache_seqlens,
+            cache_batch_idx,
+            block_table,
+            capacity,
+            page_size,
+            rotary_interleaved,
+            causal,
+        )
+    grouped = block_mask is not None or q_len < 16
+    if grouped:
+        block_m = min(64, max(16, triton.next_power_of_2(hq // hkv)))
+        programs = q_len * hkv * triton.cdiv(hq // hkv, block_m)
+    else:
+        block_m = 64
+        programs = triton.cdiv(q_len, block_m) * hq
+    grid = (programs, batch, num_splits)
+    out = torch.empty_like(q)
+    lse_out = (
+        torch.empty(q.shape[:-1], device=q.device, dtype=torch.float32) if return_softmax_lse else None
+    )
+    partial = (
+        torch.empty((num_splits, total_q, hq, d), device=q.device, dtype=torch.float32)
+        if num_splits > 1
+        else out
+    )
+    partial_lse = (
+        torch.empty((num_splits, total_q, hq), device=q.device, dtype=torch.float32)
+        if num_splits > 1
+        else lse_out
+    )
+    _inference_attention_kernel[grid](
+        q,
+        k_cache,
+        v_cache,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        cache_seqlens,
+        cache_batch_idx,
+        cache_leftpad,
+        block_table,
+        block_mask,
+        partial,
+        partial_lse,
+        d**-0.5 if softmax_scale is None else softmax_scale,
+        q_len,
+        total_q,
+        hq,
+        hkv,
+        d,
+        capacity,
+        page_size,
+        k_cache.shape[0],
+        append_len,
+        block_mask.shape[-1] if block_mask is not None else 0,
+        num_splits,
+        causal,
+        grouped,
+        block_m,
+        k_strides,
+        v_strides,
+        num_warps=4,
+    )
+    if num_splits > 1:
+        _merge_attention_splits_kernel[(total_q * hq,)](
+            partial,
+            partial_lse,
+            out,
+            lse_out,
+            total_q * hq,
+            d,
+            num_splits,
+            triton.next_power_of_2(num_splits),
+        )
+    if return_softmax_lse:
+        return out, lse_out.transpose(-1, -2).contiguous()
+    return out
+
+
+@triton.jit
+def _reduce_bitwise_or(a, b):
+    return a | b
+
+
+@triton.jit
+def _convert_block_mask_kernel(
+    input_ptr,
+    output_ptr,
+    num_blocks: tl.constexpr,
+    num_words: tl.constexpr,
+    mode: tl.constexpr,
+    input_width: tl.constexpr,
+    block_size: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    word = tl.program_id(1)
+    i = tl.arange(0, block_size)
+    if mode == "topk":
+        # Reduce bounded tiles so the number of indices is independent of the Triton tile size.
+        bits = tl.full((), 0, tl.uint64)
+        for start in range(0, input_width, block_size):
+            offset = start + i
+            ids = tl.load(input_ptr + row * input_width + offset, offset < input_width, -1)
+            valid = (ids >= 0) & (ids < num_blocks) & (ids // 64 == word)
+            bit = tl.full((block_size,), 1, tl.uint64) << (ids & 63).to(tl.uint64)
+            bits = bits | tl.reduce(tl.where(valid, bit, 0), 0, _reduce_bitwise_or)
+        tl.store(output_ptr + row * num_words + word, bits)
+    else:
+        j = word * 64 + i
+        if mode == "pack":
+            mask = tl.load(input_ptr + row * num_blocks + j, j < num_blocks, False)
+            bits = mask.to(tl.uint64) << i.to(tl.uint64)
+            tl.store(output_ptr + row * num_words + word, tl.sum(bits, 0, dtype=tl.uint64))
+        else:
+            x = tl.load(input_ptr + row * num_words + word).to(tl.uint64)
+            tl.store(output_ptr + row * num_blocks + j, (x >> i.to(tl.uint64)) & 1, j < num_blocks)
+
+
+def convert_block_mask(x: torch.Tensor, length: int, *, mode: str) -> torch.Tensor:
+    """Pack a boolean mask or TopK indices, or unpack 64-bit mask words."""
+    if x.ndim < 1 or not x.is_cuda or length < 1:
+        raise ValueError("expected nonempty GPU input")
+    words = triton.cdiv(length, 64)
+    k = x.shape[-1]
+    if mode == "pack":
+        expected_dtype = torch.bool
+    elif mode == "unpack":
+        expected_dtype = torch.int64
+    elif mode == "topk":
+        expected_dtype = torch.int32
+    else:
+        raise ValueError(f"Unknown block mask conversion: {mode}")
+    if x.dtype != expected_dtype or (mode == "unpack" and k != words):
+        raise ValueError("invalid mask type or width")
+    if mode == "pack" and k != length:
+        raise ValueError("boolean mask width must match the block count")
+    if mode == "topk" and k == 0:
+        return torch.zeros((*x.shape[:-1], words), device=x.device, dtype=torch.int64)
+    with torch_device_fn.device(x.device):
+        out = torch.empty(
+            (*x.shape[:-1], length if mode == "unpack" else words),
+            device=x.device,
+            dtype=torch.bool if mode == "unpack" else torch.int64,
+        )
+        _convert_block_mask_kernel[(x.numel() // k, words)](
+            x.contiguous(), out, length, words, mode, k,
+            min(256, triton.next_power_of_2(k)) if mode == "topk" else 64,
+        )
+        return out
+
+
+@triton.jit
+def _pool_inference_scores_kernel(
+    scores, out, cu_q, cu_k1, cu_kv, total_q, width, blocks,
+    heads: tl.constexpr, block_size: tl.constexpr, step: tl.constexpr,
+    initial: tl.constexpr, local: tl.constexpr, tile: tl.constexpr,
+):
+    # Keep 64-bit row offsets for long packed inputs. OpenBMB uses a window
+    # of floor(block_size / stride) + 1 columns and one column of left padding.
+    generic._pool_scores_kernel(
+        scores, out, cu_q, cu_k1, cu_kv, tl.cast(total_q, tl.int64), width, blocks,
+        heads, block_size, step, step + 1, 1, initial, local, tile, False,
+    )
+
+
+def max_pooling_1d_forward(
+    scores: torch.Tensor,
+    cu_seqlens_q: torch.Tensor | None,
+    cu_seqlens_k: torch.Tensor | None,
+    cache_lens: torch.Tensor | None,
+    max_seqlen_q: int,
+    cache_len: int,
+    local_blocks: int,
+    init_blocks: int,
+    block_size: int,
+    stride: int,
+) -> torch.Tensor:
+    """Pool scores with the integer block_size // stride used by OpenBMB."""
+    if (
+        scores.ndim != 3
+        or scores.dtype not in (torch.float16, torch.bfloat16)
+        or block_size <= 0
+        or stride <= 0
+        or stride > block_size
+    ):
+        raise ValueError("invalid pool input or stride")
+    _, total, width = scores.shape
+    with torch_device_fn.device(scores.device):
+        if cu_seqlens_q is None:
+            cu_seqlens_q, cu_seqlens_k, cu_kv = torch.tensor(
+                [[0, total], [0, width], [0, total + cache_len]], device=scores.device, dtype=torch.int32,
+            ).unbind()
+        else:
+            batch = cu_seqlens_q.numel() - 1
+            _validate_inference_metadata(cu_seqlens_q, (batch + 1,), scores.device)
+            _validate_inference_metadata(cu_seqlens_k, (batch + 1,), scores.device)
+            _validate_inference_metadata(cache_lens, (batch,), scores.device)
+            cache_len = max_sequence_length(cache_lens, cumulative=False)
+            # pool_scores derives each query position from KV length minus Q length.
+            cu_kv = cu_seqlens_q.clone()
+            cu_kv[1:] += cache_lens.cumsum(0, dtype=torch.int32)
+            # Compressed lengths are bounded by the padded score width.
+            lengths = cu_seqlens_k.diff().clamp_max_(width)
+            cu_seqlens_k = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+
+        blocks = triton.cdiv(max_seqlen_q + cache_len, block_size)
+        heads = scores.shape[0]
+        out = scores.new_empty((heads, total, blocks))
+        if out.numel():
+            _pool_inference_scores_kernel[(max_seqlen_q, heads, cu_seqlens_q.numel() - 1)](
+                scores.contiguous(), out, cu_seqlens_q, cu_seqlens_k, cu_kv, total, width, blocks,
+                heads, block_size, block_size // stride, init_blocks, local_blocks,
+                triton.next_power_of_2(blocks), num_warps=8,
+            )
+        return out
+
+
+def _supports_dense_inference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
+    return (
+        q.is_cuda
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and k.is_contiguous()
+        and v.is_contiguous()
+        and q.shape[-1] in (64, 128)
+        and (not torch.is_grad_enabled() or not any(x.requires_grad for x in (q, k, v)))
+    )
+
+
+def dense_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    softmax_scale: float | None,
+) -> torch.Tensor:
+    """Dispatch packed dense attention while preserving the training path."""
+    if _supports_dense_inference(q, k, v):
+        from . import infllmv2_attn_varlen_func
+
+        return infllmv2_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            causal=True,
+            softmax_scale=softmax_scale,
+        )
+    from ...infllmv2 import _dense_packed
+
+    return _dense_packed(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale)
+
+
+def _run_sparse_pipeline(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    config: InfLLMV2Config,
+    softmax_scale: float | None,
+) -> torch.Tensor:
+    # Top-k selection is discrete. Gradients flow through Stage-2 Q/K/V only.
+    with torch.no_grad():
+        k1, cu_k1 = compress_k(k, cu_seqlens_k, config.k1_kernel_size, config.k1_stride)
+        k2, cu_k2 = compress_k(k, cu_seqlens_k, config.k2_kernel_size, config.k2_stride)
+        # A single suffix query can see every compressed key in its KV history.
+        score_causal = config.causal and max_seqlen_q > 1
+        token_score = stage1(
+            q, k1, k2, cu_seqlens_q, cu_k1, cu_k2, max_seqlen_q,
+            config.k1_stride, config.k2_stride, softmax_scale, score_causal, cu_seqlens_k,
+        )
+        block_score = generic.pool_scores(
+            token_score, cu_seqlens_q, cu_k1, max_seqlen_q,
+            config.k1_kernel_size, config.k1_stride, config.block_size,
+            config.init_blocks, config.local_blocks, cu_seqlens_k, max_seqlen_k,
+            _valid_only=True,
+        )
+        selected = select_blocks(
+            block_score, cu_seqlens_q, config.topk, config.block_size, cu_seqlens_k
+        )
+    return sparse_attention(
+        q, k, v, selected, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
+        config.block_size, softmax_scale, config.causal,
+    )
+
+
+def infllmv2_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    *,
+    config: InfLLMV2Config | None = None,
+    softmax_scale: float | None = None,
+) -> torch.Tensor:
+    """Run packed NVIDIA prefill or a suffix query over a continuous KV cache."""
+    config = config or InfLLMV2Config()
+    config.validate()
+    _validate_packed_inputs(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k)
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    cu_seqlens_q, cu_seqlens_k = cu_seqlens_q.contiguous(), cu_seqlens_k.contiguous()
+    if max_seqlen_k < config.dense_len:
+        return dense_forward(
+            q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale,
+        )
+    return _run_sparse_pipeline(
+        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+        config, softmax_scale,
+    )
+
+
+def infllmv2_decode(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_k: int,
+    *,
+    config: InfLLMV2Config | None = None,
+    softmax_scale: float | None = None,
+) -> torch.Tensor:
+    """Run one query per sequence with the current token already in the cache."""
+    batch = cu_seqlens_k.numel() - 1
+    if q.ndim != 3 or q.shape[0] != batch:
+        raise ValueError("decode q must have [batch, Hq, D] layout")
+    cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
+    return infllmv2_attention(
+        q, k_cache, v_cache, cu_seqlens_q, cu_seqlens_k, 1, max_seqlen_k,
+        config=config, softmax_scale=softmax_scale,
+    )
