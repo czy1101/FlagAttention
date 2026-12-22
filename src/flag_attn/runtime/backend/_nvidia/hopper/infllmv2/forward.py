@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # Licensed under the Apache License, Version 2.0.
 
-"""Hopper InfLLM-V2 forward paths with optional TMA/WGMMA and radix kernels."""
+"""Hopper InfLLM-V2 inference, with optional TMA/WGMMA and radix kernels."""
 
 from __future__ import annotations
 
@@ -10,9 +10,13 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+
 from flag_attn.infllmv2 import forward as generic
-from flag_attn.infllmv2.operator import InfLLMV2Config, _validate_packed_inputs
+from flag_attn.infllmv2 import operator
+from flag_attn.infllmv2.operator import InfLLMV2Config
 from flag_attn.runtime import torch_device_fn
+
+from ...infllmv2 import _dense_packed, select_blocks, sparse_attention, stage1
 
 try:
     import triton.experimental.tle.language as tle
@@ -21,8 +25,8 @@ except (ImportError, AttributeError):
     tle = None
     TensorDescriptor = None
 
-# Standard Triton on SM90 can run the inference kernels without TLE.
-_HAS_TLE = all(hasattr(getattr(tle, "gpu", None), name) for name in (
+# Standard Triton inference is available on Hopper even without TLE.
+HAS_TLE = all(hasattr(getattr(tle, "gpu", None), name) for name in (
     "alloc", "local_ptr", "alloc_barriers", "barrier_wait", "barrier_arrive",
     "copy", "wgmma", "wgmma_wait", "smem", "READY",
 ))
@@ -602,7 +606,7 @@ def compress_k(
     stride: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Triton mean-pooling compression for packed ``[Tk, Hkv, D]`` keys."""
-    generic._check_contiguous(k, cu_seqlens_k)
+    generic._check_contiguous(k)
     if cu_seqlens_k.dtype != torch.int32:
         raise TypeError("cu_seqlens_k must be int32")
     cu_out = compressed_lengths(cu_seqlens_k, kernel_size, stride)
@@ -677,25 +681,54 @@ def _stage1_triton(
     return out
 
 
-def stage1(
-    q, k1, k2, cu_seqlens_q, cu_seqlens_k1, cu_seqlens_k2, max_seqlen_q,
-    k1_stride=16, k2_stride=64, softmax_scale=None, causal=True, cu_seqlens_k=None,
-    *, _allow_tle=True,
-):
-    implementation = _stage1_triton
-    # H100 only amortizes the double-buffered TMA/WGMMA setup at long prefill.
+def infllmv2_attn_stage1(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    cu_seqlens_v: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    dropout_p: float = 0.0,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    window_size: tuple[int, int] = (-1, -1),
+    softcap: float = 0.0,
+    alibi_slopes: torch.Tensor | None = None,
+    deterministic: bool = False,
+    return_attn_probs: bool = True,
+    block_table: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Use existing fine/coarse scoring on compressed packed keys."""
+
     if (
-        _allow_tle and max_seqlen_q >= 65536
-        and q.dtype == k1.dtype == k2.dtype == torch.bfloat16
-        and q.shape[1] == 16 * k1.shape[1] and q.shape[2] in (64, 128)
-        # Empty compressed K2 cannot be described by a CUDA TensorMap.
-        and k1.shape[0] > 0 and k2.shape[0] > 0 and _HAS_TLE
+        dropout_p
+        or window_size != (-1, -1)
+        or softcap
+        or alibi_slopes is not None
+        or block_table is not None
     ):
-        implementation = stage1_tle_hopper
-    return implementation(
-        q, k1, k2, cu_seqlens_q, cu_seqlens_k1, cu_seqlens_k2, max_seqlen_q,
-        k1_stride, k2_stride, softmax_scale, causal, cu_seqlens_k,
-    )
+        raise NotImplementedError("only continuous packed stage 1 inference is supported")
+    with torch_device_fn.device(q.device):
+        y = stage1(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            cu_seqlens_v,
+            max_seqlen_q,
+            softmax_scale=softmax_scale,
+            causal=causal,
+        )
+        if y.shape[-1] > max_seqlen_k:
+            raise ValueError("max_seqlen_k too small")
+        if y.shape[-1] < max_seqlen_k:
+            padded = y.new_zeros((*y.shape[:-1], max_seqlen_k))
+            padded[:, :, : y.shape[-1]].copy_(y)
+            return padded
+        return y
 
 
 @triton.jit
@@ -747,41 +780,6 @@ def _select_blocks_streaming(block_score, cu_seqlens_q, topk, block_size, cu_seq
         block_score, candidates, out, max_blocks, topk, padded_k,
     )
     return out
-
-
-def select_blocks(
-    block_score, cu_seqlens_q, topk, block_size=64, cu_seqlens_k=None,
-    *, _allow_tle=True,
-):
-    if topk <= 0 or topk > 2048:
-        raise ValueError("TopK must be in [1, 2048]")
-    implementation = _select_blocks_streaming
-    if (
-        _allow_tle and (topk & (topk - 1)) == 0 and block_score.shape[1] >= 1024
-        and 256 < block_score.shape[-1] <= 4096 and topk <= 64
-        and block_score.dtype == torch.bfloat16 and _HAS_TLE
-        and max_sequence_length(cu_seqlens_q) >= 1024
-    ):
-        implementation = select_blocks_tle_radix
-    return implementation(block_score, cu_seqlens_q, topk, block_size, cu_seqlens_k)
-
-
-def sparse_attention(
-    q, k, v, selected_blocks, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
-    block_size=64, softmax_scale=None, causal=True, *, _allow_tle=True,
-):
-    implementation = generic.sparse_attention
-    if (
-        _allow_tle and (not torch.is_grad_enabled() or not any(t.requires_grad for t in (q, k, v)))
-        and max_seqlen_q >= 1024 and q.dtype == k.dtype == v.dtype == torch.bfloat16
-        and q.shape[1] == 16 * k.shape[1] and q.shape[2] == 128 and block_size == 64
-        and _HAS_TLE
-    ):
-        implementation = sparse_attention_tle_hopper
-    return implementation(
-        q, k, v, selected_blocks, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
-        block_size, softmax_scale, causal,
-    )
 
 
 @triton.jit
@@ -1198,10 +1196,8 @@ def inference_attention_forward(
     num_splits: int = 1,
     return_softmax_lse: bool = False,
     topk_idx: torch.Tensor | None = None,
-    return_attn_probs: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run packed or cached attention and optionally return per-head log-sum-exp."""
-    return_softmax_lse = return_softmax_lse or return_attn_probs
     packed = cu_seqlens_q is not None
     if q.ndim != (3 if packed else 4) or k_cache.ndim != (3 if packed and block_table is None else 4):
         raise ValueError("incorrect query or cache rank")
@@ -1364,6 +1360,109 @@ def inference_attention_forward(
     return out
 
 
+def infllmv2_attn_with_kvcache(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k: torch.Tensor | None = None,
+    v: torch.Tensor | None = None,
+    rotary_cos: torch.Tensor | None = None,
+    rotary_sin: torch.Tensor | None = None,
+    cache_seqlens: torch.Tensor | int | None = None,
+    cache_batch_idx: torch.Tensor | None = None,
+    cache_leftpad: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    window_size: tuple[int, int] = (-1, -1),
+    softcap: float = 0.0,
+    rotary_interleaved: bool = True,
+    alibi_slopes: torch.Tensor | None = None,
+    num_splits: int = 0,
+    return_softmax_lse: bool = False,
+    topk_idx: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Inference only. Append in place without advancing caller-owned lengths.
+
+    Pass logical block IDs [B,Hkv,Q,K] (duplicates ignored, -1 pads), valid page IDs and
+    disjoint writable cache rows/pages. Each attention block contains 64 tokens.
+    """
+    if window_size != (-1, -1) or softcap or alibi_slopes is not None:
+        raise NotImplementedError("local attention, softcap and ALiBi are not supported")
+    with torch_device_fn.device(q.device):
+        return inference_attention_forward(
+            q,
+            k_cache,
+            v_cache,
+            k=k,
+            v=v,
+            rotary_cos=rotary_cos,
+            rotary_sin=rotary_sin,
+            cache_seqlens=cache_seqlens,
+            cache_batch_idx=cache_batch_idx,
+            cache_leftpad=cache_leftpad,
+            block_table=block_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            rotary_interleaved=rotary_interleaved,
+            num_splits=num_splits,
+            return_softmax_lse=return_softmax_lse,
+            topk_idx=topk_idx,
+        )
+
+
+@torch.no_grad()
+def infllmv2_attn_varlen_func(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    dropout_p: float = 0.0,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    window_size: tuple[int, int] = (-1, -1),
+    softcap: float = 0.0,
+    alibi_slopes: torch.Tensor | None = None,
+    deterministic: bool = False,
+    return_attn_probs: bool = False,
+    block_table: torch.Tensor | None = None,
+    topk_idx: torch.Tensor | None = None,
+    *,
+    return_softmax_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Forward only. Packed int32 offsets, optional [Hkv,total_q,K] logical block IDs."""
+    if dropout_p or window_size != (-1, -1) or softcap or alibi_slopes is not None:
+        raise NotImplementedError("dropout, local windows, softcap and ALiBi are unsupported")
+    with torch_device_fn.device(q.device):
+        result = inference_attention_forward(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            block_table=block_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            topk_idx=topk_idx,
+            return_softmax_lse=return_softmax_lse or return_attn_probs,
+        )
+        if return_attn_probs:
+            if topk_idx is not None:
+                # OpenBMB folds each group of query heads into the sequence dimension.
+                out, lse = result
+                hkv = k.shape[-2]
+                lse = lse.T.reshape(q.shape[0], hkv, -1).transpose(0, 1).reshape(hkv, -1)
+                result = out, lse.contiguous()
+            # OpenBMB returns an empty probability tensor when dropout is disabled.
+            return (*result, q.new_empty((0,)))
+        return result
+
+
 @triton.jit
 def _reduce_bitwise_or(a, b):
     return a | b
@@ -1436,6 +1535,27 @@ def convert_block_mask(x: torch.Tensor, length: int, *, mode: str) -> torch.Tens
         return out
 
 
+def blockmask_to_uint64(blockmask: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Pack a boolean block mask and return its original width."""
+    return convert_block_mask(blockmask, blockmask.shape[-1], mode="pack"), blockmask.shape[-1]
+
+
+def uint64_to_bool(uint64_array: torch.Tensor, last_dim_size: int) -> torch.Tensor:
+    """Unpack mask words, trimming padding at the last block."""
+    return convert_block_mask(uint64_array, last_dim_size, mode="unpack")
+
+
+def topk_to_uint64(
+    topk_idx: torch.Tensor,
+    max_seqlen_k: int,
+    block_size: int,
+    memory_buffer: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, int]:
+    """Pack TopK indices into new storage. OpenBMB accepts but ignores memory_buffer."""
+    length = triton.cdiv(max_seqlen_k, block_size)
+    return convert_block_mask(topk_idx, length, mode="topk"), length
+
+
 @triton.jit
 def _pool_inference_scores_kernel(
     scores, out, cu_q, cu_k1, cu_kv, total_q, width, blocks,
@@ -1502,45 +1622,65 @@ def max_pooling_1d_forward(
         return out
 
 
+def max_pooling_1d(
+    input: torch.Tensor,
+    cache_len: int,
+    local_blocks: int,
+    init_blocks: int,
+    block_size: int = 64,
+    stride: int = 16,
+) -> torch.Tensor:
+    """Max-pool compressed attention scores for one sequence."""
+    return max_pooling_1d_forward(
+        input,
+        None,
+        None,
+        None,
+        input.shape[1],
+        cache_len,
+        local_blocks,
+        init_blocks,
+        block_size,
+        stride,
+    )
+
+
+def max_pooling_1d_varlen(
+    input: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    cache_lens: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    local_blocks: int,
+    init_blocks: int,
+    block_size: int = 64,
+    stride: int = 16,
+) -> torch.Tensor:
+    """Max-pool packed scores using per-sequence cache lengths."""
+    if input.shape[-1] != max_seqlen_k or cu_seqlens_k is None or cache_lens is None:
+        raise ValueError("expected packed lengths and padded score width")
+    return max_pooling_1d_forward(
+        input,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        cache_lens,
+        max_seqlen_q,
+        0,
+        local_blocks,
+        init_blocks,
+        block_size,
+        stride,
+    )
+
+
 def _supports_dense_inference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
     return (
         q.is_cuda
         and q.dtype in (torch.bfloat16, torch.float16)
-        and k.is_contiguous()
-        and v.is_contiguous()
         and q.shape[-1] in (64, 128)
         and (not torch.is_grad_enabled() or not any(x.requires_grad for x in (q, k, v)))
     )
-
-
-def dense_forward(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    cu_seqlens_q: torch.Tensor,
-    cu_seqlens_k: torch.Tensor,
-    max_seqlen_q: int,
-    max_seqlen_k: int,
-    softmax_scale: float | None,
-) -> torch.Tensor:
-    """Dispatch packed dense attention while preserving the training path."""
-    if _supports_dense_inference(q, k, v):
-        from . import infllmv2_attn_varlen_func
-
-        return infllmv2_attn_varlen_func(
-            q,
-            k,
-            v,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q,
-            max_seqlen_k,
-            causal=True,
-            softmax_scale=softmax_scale,
-        )
-    from ...infllmv2 import _dense_packed
-
-    return _dense_packed(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale)
 
 
 def _run_sparse_pipeline(
@@ -1594,13 +1734,16 @@ def infllmv2_attention(
     """Run packed NVIDIA prefill or a suffix query over a continuous KV cache."""
     config = config or InfLLMV2Config()
     config.validate()
-    _validate_packed_inputs(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k)
+    operator._validate_packed_inputs(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k)
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     cu_seqlens_q, cu_seqlens_k = cu_seqlens_q.contiguous(), cu_seqlens_k.contiguous()
     if max_seqlen_k < config.dense_len:
-        return dense_forward(
-            q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale,
-        )
+        if _supports_dense_inference(q, k, v):
+            return infllmv2_attn_varlen_func(
+                q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+                causal=True, softmax_scale=softmax_scale,
+            )
+        return _dense_packed(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale)
     return _run_sparse_pipeline(
         q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
         config, softmax_scale,
