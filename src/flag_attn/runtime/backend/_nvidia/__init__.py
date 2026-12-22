@@ -18,7 +18,7 @@ import importlib
 
 _OPERATOR_EXPORTS = {
     "infllmv2_attention": (".infllmv2", "infllmv2_attention"),
-    "infllmv2_decode": (".", "infllmv2_decode"),
+    "infllmv2_decode": (".infllmv2", "infllmv2_decode"),
     "infllmv2_stage1": (".infllmv2", "stage1"),
     "infllmv2_select_blocks": (".infllmv2", "select_blocks"),
     "infllmv2_sparse_attention": (".infllmv2", "sparse_attention"),
@@ -56,16 +56,6 @@ _OPERATOR_EXPORTS = {
     "minimax_m3_sparse_attn": (".minimax_sparse_attention.sparse_attn", "minimax_m3_sparse_attn"),
     "minimax_m3_sparse_attn_decode": (".minimax_sparse_attention.sparse_attn", "minimax_m3_sparse_attn_decode"),
 }
-
-
-def infllmv2_decode(q, k_cache, v_cache, cu_seqlens_k, max_seqlen_k, *, config=None, softmax_scale=None):
-    """Defer the kernel import because the public package resolves decode during initialization."""
-    from .infllmv2 import infllmv2_decode as decode
-
-    return decode(
-        q, k_cache, v_cache, cu_seqlens_k, max_seqlen_k,
-        config=config, softmax_scale=softmax_scale,
-    )
 
 
 def __getattr__(name):

@@ -15,8 +15,12 @@ from flag_attn.infllmv2 import forward as generic
 from flag_attn.infllmv2 import operator
 from flag_attn.infllmv2.operator import InfLLMV2Config
 from flag_attn.runtime import torch_device_fn
-
-from ...infllmv2 import _dense_packed, select_blocks, sparse_attention, stage1
+from flag_attn.runtime.backend._nvidia.infllmv2 import (
+    _dense_packed,
+    select_blocks,
+    sparse_attention,
+    stage1,
+)
 
 try:
     import triton.experimental.tle.language as tle
@@ -87,7 +91,7 @@ def _stage1_tle_hopper_kernel(
     offs_g = tl.arange(0, group)
     offs_d = tl.arange(0, d)
     q_local = q_local_start + offs_q
-    q_index = q_start + q_local
+    q_index = q_start.to(tl.int64) + q_local
     q_mask = q_index < q_end
     qv = tl.load(
         q_ptr
@@ -276,9 +280,9 @@ def _select_blocks_tle_radix_kernel(
         max_blocks,
         tl.minimum((k_len + block_size - 1) // block_size, (q_position + block_size) // block_size),
     )
-    q_index = q_start + q_local
+    q_index = q_start.to(tl.int64) + q_local
     off_t = tl.arange(0, block_t)
-    out_row = out_ptr + hk * total_q * topk + q_index * topk
+    out_row = out_ptr + hk.to(tl.int64) * total_q * topk + q_index * topk
     if valid_blocks <= topk:
         tl.store(out_row + off_t, tl.where(off_t < valid_blocks, off_t, -1), mask=off_t < topk)
         return
@@ -289,7 +293,7 @@ def _select_blocks_tle_radix_kernel(
         [16], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False
     )
     count_ptrs = tle.gpu.local_ptr(counts_smem, (bins,))
-    score_row = score_ptr + hk * total_q * max_blocks + q_index * max_blocks
+    score_row = score_ptr + hk.to(tl.int64) * total_q * max_blocks + q_index * max_blocks
     n_tiles = tl.cdiv(valid_blocks, block_k)
     desired = tl.full((), 0, tl.uint32)
     desired_mask = tl.full((), 0, tl.uint32)
@@ -397,7 +401,7 @@ def _sparse_attention_tle_hopper_kernel(
     k_end = tl.load(cu_k_ptr + batch + 1)
     q_len = q_end - q_start
     k_len = k_end - k_start
-    q_index = q_start + q_local
+    q_index = q_start.to(tl.int64) + q_local
 
     offs_g = tl.arange(0, group)
     offs_d = tl.arange(0, d)
@@ -617,20 +621,40 @@ def compress_k(
     max_chunks = max_sequence_length(cu_out)
     block_window = triton.next_power_of_2(kernel_size)
     block_d = triton.next_power_of_2(k.shape[2])
-    generic._compress_k_kernel[(max_chunks, k.shape[1], cu_seqlens_k.numel() - 1)](
-        k,
-        out,
-        cu_seqlens_k,
-        cu_out,
-        hkv=k.shape[1],
-        d=k.shape[2],
-        kernel_size=kernel_size,
-        stride=stride,
-        block_window=block_window,
-        block_d=block_d,
-        num_warps=4,
-    )
+    with torch_device_fn.device(k.device):
+        generic._compress_k_kernel[(max_chunks, k.shape[1], cu_seqlens_k.numel() - 1)](
+            k,
+            out,
+            cu_seqlens_k,
+            cu_out,
+            hkv=k.shape[1],
+            d=k.shape[2],
+            kernel_size=kernel_size,
+            stride=stride,
+            block_window=block_window,
+            block_d=block_d,
+            num_warps=4,
+        )
     return out, cu_out
+
+
+# Widen both independent row products before entering the portable JIT body.
+_stage1_kernel = generic._stage1_kernel.fn
+
+
+@triton.jit
+def _stage1_wide_kernel(
+    q, k1, k2, out, cu_q, cu_k1, cu_k2, cu_k,
+    hq: tl.constexpr, hkv: tl.constexpr, group: tl.constexpr, d: tl.constexpr,
+    total_q, max_k1, scale, k1_stride: tl.constexpr, k2_stride: tl.constexpr,
+    causal: tl.constexpr, tune_key: tl.constexpr, block_q: tl.constexpr,
+    block_g: tl.constexpr, block_d: tl.constexpr, block_n: tl.constexpr,
+):
+    _stage1_kernel(
+        q, k1, k2, out, cu_q, cu_k1, cu_k2, cu_k, hq, hkv, group, d,
+        tl.cast(total_q, tl.int64), tl.cast(max_k1, tl.int64), scale,
+        k1_stride, k2_stride, causal, tune_key, block_q, block_g, block_d, block_n,
+    )
 
 
 def _stage1_triton(
@@ -664,9 +688,10 @@ def _stage1_triton(
 
     kernel = generic._stage1_kernel
     options = {}
-    if max_seqlen_q < 1024:
-        # Match the portable kernel's fixed short-query schedule.
-        kernel = kernel.fn
+    wide = out.numel() >= 2**31
+    if wide or max_seqlen_q < 1024:
+        # Use the portable short-query schedule for the wide JIT wrapper too.
+        kernel = _stage1_wide_kernel if wide else kernel.fn
         options = dict(block_q=1, block_n=128, num_warps=4, num_stages=2)
     kernel[grid](
         q, k1, k2, out, cu_seqlens_q, cu_seqlens_k1, cu_seqlens_k2, cu_seqlens_k,
@@ -753,6 +778,28 @@ def _trim_topk_candidates_kernel(
     tl.store(out_ptr + row * topk + rank, selected, mask=rank < topk)
 
 
+@triton.jit
+def _query_offsets_kernel(src, dst, size, tile: tl.constexpr):
+    """Generate unit-length decode offsets or widen existing packed offsets."""
+    i = tl.program_id(0) * tile + tl.arange(0, tile)
+    if src is None:
+        tl.store(dst + i, i, i < size)
+    else:
+        value = tl.load(src + i, i < size, 0)
+        tl.store(dst + i, value.to(tl.int64), i < size)
+
+
+@triton.jit
+def _select_blocks_wide_kernel(
+    scores, out, cu_q, cu_k, total_q, max_blocks, hkv: tl.constexpr,
+    block_size: tl.constexpr, topk: tl.constexpr, block_b: tl.constexpr,
+):
+    generic._select_blocks_streaming_kernel(
+        scores, out, cu_q, cu_k, tl.cast(total_q, tl.int64), tl.cast(max_blocks, tl.int64),
+        hkv, block_size, topk, block_b,
+    )
+
+
 def _select_blocks_streaming(block_score, cu_seqlens_q, topk, block_size, cu_seqlens_k):
     """Use the portable power-of-two kernel and trim only non-power-of-two selections."""
     cu_seqlens_k = cu_seqlens_q if cu_seqlens_k is None else cu_seqlens_k
@@ -767,7 +814,15 @@ def _select_blocks_streaming(block_score, cu_seqlens_q, topk, block_size, cu_seq
     candidates = torch.full((hkv, total_q, padded_k), -1, dtype=torch.int32, device=block_score.device)
     grid = (max_sequence_length(cu_seqlens_q), hkv, cu_seqlens_q.numel() - 1)
     block_b = max(64, padded_k, triton.next_power_of_2(min(max_blocks, 1024)))
-    generic._select_blocks_streaming_kernel[grid](
+    kernel = generic._select_blocks_streaming_kernel
+    if max(block_score.numel(), candidates.numel()) >= 2**31:
+        kernel = _select_blocks_wide_kernel
+        # The selector multiplies q_start by the constexpr TopK for the output.
+        offsets = torch.empty_like(cu_seqlens_q, dtype=torch.int64)
+        size = offsets.numel()
+        _query_offsets_kernel[(triton.cdiv(size, 256),)](cu_seqlens_q, offsets, size, 256)
+        cu_seqlens_q = offsets
+    kernel[grid](
         block_score, candidates, cu_seqlens_q, cu_seqlens_k, total_q, max_blocks,
         hkv=hkv, block_size=block_size, topk=padded_k, block_b=block_b,
         num_warps=2 if block_b <= 64 else (4 if block_b <= 128 else 8), num_stages=2,
@@ -796,6 +851,14 @@ def _normalize_block_indices_kernel(
     tl.store(selected + start + rank, tl.where(ids < num_blocks, ids, -1), rank < topk)
 
 
+@triton.jit
+def _transpose_lse_kernel(src, dst, rows, heads, tile: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64) * tile + tl.arange(0, tile)
+    head = tl.program_id(1)
+    value = tl.load(src + row * heads + head, row < rows, 0.0)
+    tl.store(dst + head.to(tl.int64) * rows + row, tl.where(value == -float("inf"), float("inf"), value), row < rows)
+
+
 @torch.no_grad()
 def _packed_sparse_forward(
     q, k, v, topk_idx, cu_q, cu_k, max_q, max_k, softmax_scale, causal, return_softmax_lse,
@@ -818,8 +881,11 @@ def _packed_sparse_forward(
         return sparse_attention(*args)
     # Hopper Stage2 returns only O. Portable Stage2 also supplies per-token LSE.
     out, lse = generic._sparse_attention_forward(*args, store_lse=True)
-    lse.masked_fill_(torch.isneginf(lse), float("inf"))
-    return out, lse.T.contiguous()
+    rows, heads = lse.shape
+    result = lse.new_empty((heads, rows))
+    if lse.numel():
+        _transpose_lse_kernel[(triton.cdiv(rows, 256), heads)](lse, result, rows, heads, 256)
+    return out, result
 
 
 @triton.jit
@@ -1056,7 +1122,7 @@ def _merge_attention_splits_kernel(
     row = tl.program_id(0).to(tl.int64)
     s = tl.arange(0, block_splits)
     d = tl.arange(0, head_dim)
-    idx = s * num_rows + row
+    idx = s.to(tl.int64) * num_rows + row
     l = tl.load(partial_lse_ptr + idx, s < num_splits, -float("inf"))
     m = tl.max(l, 0)
     w = tl.exp(l - tl.where(m == -float("inf"), 0.0, m))
@@ -1557,16 +1623,36 @@ def topk_to_uint64(
 
 
 @triton.jit
-def _pool_inference_scores_kernel(
+def _pool_offsets_kernel(cu_q, cu_k, cache, cu_kv, clipped, batch, width, tile: tl.constexpr):
+    """Reconstruct KV offsets and bound each compressed sequence by the score width."""
+    tl.store(cu_kv, tl.load(cu_q))
+    tl.store(clipped, 0)
+    cache_prefix = 0
+    key_prefix = 0
+    for start in range(0, batch, tile):
+        i = start + tl.arange(0, tile)
+        valid = i < batch
+        q_end = tl.load(cu_q + i + 1, valid, 0)
+        history = tl.load(cache + i, valid, 0)
+        length = tl.load(cu_k + i + 1, valid, 0) - tl.load(cu_k + i, valid, 0)
+        length = tl.minimum(length, width)
+        tl.store(cu_kv + i + 1, q_end + cache_prefix + tl.cumsum(history, 0), valid)
+        tl.store(clipped + i + 1, key_prefix + tl.cumsum(length, 0), valid)
+        cache_prefix += tl.sum(history, 0)
+        key_prefix += tl.sum(length, 0)
+
+
+@triton.jit
+def _pool_scores_wide_kernel(
     scores, out, cu_q, cu_k1, cu_kv, total_q, width, blocks,
     heads: tl.constexpr, block_size: tl.constexpr, step: tl.constexpr,
     initial: tl.constexpr, local: tl.constexpr, tile: tl.constexpr,
+    pad: tl.constexpr, valid_only: tl.constexpr,
 ):
-    # Keep 64-bit row offsets for long packed inputs. OpenBMB uses a window
-    # of floor(block_size / stride) + 1 columns and one column of left padding.
     generic._pool_scores_kernel(
-        scores, out, cu_q, cu_k1, cu_kv, tl.cast(total_q, tl.int64), width, blocks,
-        heads, block_size, step, step + 1, 1, initial, local, tile, False,
+        scores, out, cu_q, cu_k1, cu_kv, tl.cast(total_q, tl.int64),
+        tl.cast(width, tl.int64), tl.cast(blocks, tl.int64),
+        heads, block_size, step, step + pad, pad, initial, local, tile, valid_only,
     )
 
 
@@ -1603,21 +1689,21 @@ def max_pooling_1d_forward(
             _validate_inference_metadata(cu_seqlens_k, (batch + 1,), scores.device)
             _validate_inference_metadata(cache_lens, (batch,), scores.device)
             cache_len = max_sequence_length(cache_lens, cumulative=False)
-            # pool_scores derives each query position from KV length minus Q length.
-            cu_kv = cu_seqlens_q.clone()
-            cu_kv[1:] += cache_lens.cumsum(0, dtype=torch.int32)
-            # Compressed lengths are bounded by the padded score width.
-            lengths = cu_seqlens_k.diff().clamp_max_(width)
-            cu_seqlens_k = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+            cu_kv = torch.empty_like(cu_seqlens_q)
+            clipped = torch.empty_like(cu_seqlens_k)
+            _pool_offsets_kernel[(1,)](
+                cu_seqlens_q, cu_seqlens_k, cache_lens, cu_kv, clipped, batch, width, 256,
+            )
+            cu_seqlens_k = clipped
 
         blocks = triton.cdiv(max_seqlen_q + cache_len, block_size)
         heads = scores.shape[0]
         out = scores.new_empty((heads, total, blocks))
         if out.numel():
-            _pool_inference_scores_kernel[(max_seqlen_q, heads, cu_seqlens_q.numel() - 1)](
+            _pool_scores_wide_kernel[(max_seqlen_q, heads, cu_seqlens_q.numel() - 1)](
                 scores.contiguous(), out, cu_seqlens_q, cu_seqlens_k, cu_kv, total, width, blocks,
                 heads, block_size, block_size // stride, init_blocks, local_blocks,
-                triton.next_power_of_2(blocks), num_warps=8,
+                triton.next_power_of_2(blocks), pad=1, valid_only=False, num_warps=8,
             )
         return out
 
@@ -1704,12 +1790,23 @@ def _run_sparse_pipeline(
             q, k1, k2, cu_seqlens_q, cu_k1, cu_k2, max_seqlen_q,
             config.k1_stride, config.k2_stride, softmax_scale, score_causal, cu_seqlens_k,
         )
-        block_score = generic.pool_scores(
-            token_score, cu_seqlens_q, cu_k1, max_seqlen_q,
-            config.k1_kernel_size, config.k1_stride, config.block_size,
-            config.init_blocks, config.local_blocks, cu_seqlens_k, max_seqlen_k,
-            _valid_only=True,
-        )
+        heads, total, width = token_score.shape
+        blocks = triton.cdiv(max_seqlen_k, config.block_size)
+        if max(token_score.numel(), heads * total * blocks) >= 2**31:
+            block_score = token_score.new_empty((heads, total, blocks))
+            _pool_scores_wide_kernel[(max_seqlen_q, heads, cu_seqlens_q.numel() - 1)](
+                token_score, block_score, cu_seqlens_q, cu_k1, cu_seqlens_k, total, width, blocks,
+                heads, config.block_size, config.block_size // config.k1_stride,
+                config.init_blocks, config.local_blocks, triton.next_power_of_2(blocks),
+                pad=config.k1_kernel_size // config.k1_stride - 1, valid_only=True, num_warps=8,
+            )
+        else:
+            block_score = generic.pool_scores(
+                token_score, cu_seqlens_q, cu_k1, max_seqlen_q,
+                config.k1_kernel_size, config.k1_stride, config.block_size,
+                config.init_blocks, config.local_blocks, cu_seqlens_k, max_seqlen_k,
+                _valid_only=True,
+            )
         selected = select_blocks(
             block_score, cu_seqlens_q, config.topk, config.block_size, cu_seqlens_k
         )
@@ -1737,17 +1834,18 @@ def infllmv2_attention(
     operator._validate_packed_inputs(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k)
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     cu_seqlens_q, cu_seqlens_k = cu_seqlens_q.contiguous(), cu_seqlens_k.contiguous()
-    if max_seqlen_k < config.dense_len:
-        if _supports_dense_inference(q, k, v):
-            return infllmv2_attn_varlen_func(
-                q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
-                causal=True, softmax_scale=softmax_scale,
-            )
-        return _dense_packed(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale)
-    return _run_sparse_pipeline(
-        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
-        config, softmax_scale,
-    )
+    with torch_device_fn.device(q.device):
+        if max_seqlen_k < config.dense_len:
+            if _supports_dense_inference(q, k, v):
+                return infllmv2_attn_varlen_func(
+                    q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+                    causal=True, softmax_scale=softmax_scale,
+                )
+            return _dense_packed(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale)
+        return _run_sparse_pipeline(
+            q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+            config, softmax_scale,
+        )
 
 
 def infllmv2_decode(
@@ -1764,7 +1862,9 @@ def infllmv2_decode(
     batch = cu_seqlens_k.numel() - 1
     if q.ndim != 3 or q.shape[0] != batch:
         raise ValueError("decode q must have [batch, Hq, D] layout")
-    cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
+    cu_seqlens_q = torch.empty(batch + 1, dtype=torch.int32, device=q.device)
+    with torch_device_fn.device(q.device):
+        _query_offsets_kernel[(triton.cdiv(batch + 1, 256),)](None, cu_seqlens_q, batch + 1, 256)
     return infllmv2_attention(
         q, k_cache, v_cache, cu_seqlens_q, cu_seqlens_k, 1, max_seqlen_k,
         config=config, softmax_scale=softmax_scale,
